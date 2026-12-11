@@ -1,0 +1,36 @@
+name: Bug / Numerical Defect
+description: Report a software defect, CI failure, or interval bound violation
+labels: ["bug"]
+body:
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened
+      description: Concise description of the failure, crash, or bound violation.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_behavior
+    attributes:
+      label: Expected behavior / bound property
+      description: Expected mathematical invariant, bound guarantee, or test outcome.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction command
+      description: Exact command(s) and seed/parameters to reproduce the defect.
+      placeholder: pytest phase1_python/tests/test_06_ubama_bounded_moments.py -k fuzz
+    validations:
+      required: true
+
+  - type: textarea
+    id: affected_paths
+    attributes:
+      label: Affected paths
+      description: Exact repository paths involved in this defect.
+    validations:
+      required: true
