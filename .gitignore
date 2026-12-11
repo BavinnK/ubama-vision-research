@@ -61,4 +61,8 @@ $RECYCLE.BIN/
 *.onnx
 
 # Raw Datasets
-phase1_python/data/raw/
+phase1_python/data/*
+!phase1_python/data/.gitkeep
+
+# Local Notes
+docs/local/
