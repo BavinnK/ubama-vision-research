@@ -1,0 +1,82 @@
+name: Research Task
+description: Create a scoped Phase 1 or Phase 2 research task with explicit owned paths
+labels: ["task"]
+body:
+  - type: input
+    id: task_id
+    attributes:
+      label: Task ID
+      description: Unique task identifier from the project backlog.
+      placeholder: P1-06
+    validations:
+      required: true
+
+  - type: dropdown
+    id: milestone
+    attributes:
+      label: Milestone
+      options:
+        - "Milestone 1: Datasets"
+        - "Milestone 2: Baselines (M1-M3)"
+        - "Milestone 3: UBAMA Math & Core"
+        - "Milestone 4: Benchmarks & Ablation"
+        - "Phase 2: STM32 Hardware"
+    validations:
+      required: true
+
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: Clear, single-task objective and deliverables.
+    validations:
+      required: true
+
+  - type: textarea
+    id: references
+    attributes:
+      label: Spec / Math References
+      description: Relevant sections in docs/PROJECT_SPEC.md, docs/UBAMA_MATH.md, or docs/DECISIONS.md.
+      value: |
+        - docs/PROJECT_SPEC.md
+        - docs/UBAMA_MATH.md
+        - docs/DECISIONS.md
+    validations:
+      required: true
+
+  - type: textarea
+    id: owned_paths
+    attributes:
+      label: Owned Paths
+      description: Exact files or glob patterns this issue may modify (reviewers and CI reject edits outside this list).
+      placeholder: |
+        - phase1_python/src/06_ubama_bounded_moments.py
+        - phase1_python/tests/test_06_ubama_bounded_moments.py
+    validations:
+      required: true
+
+  - type: input
+    id: depends_on
+    attributes:
+      label: Depends On
+      description: Blocking issue numbers (e.g., #1, #2) or None.
+      placeholder: None
+    validations:
+      required: true
+
+  - type: input
+    id: branch_name
+    attributes:
+      label: Branch Name
+      description: "Must match ^(feat|fix|math|exp|test|docs|chore)/[a-z0-9]+(-[a-z0-9]+)*$"
+      placeholder: math/ubama-interval-bounds
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance & Verification Criteria
+      description: Unit tests required; for UBAMA tasks, include analytical derivation in docs/UBAMA_MATH.md and numerical fuzz tests verifying zero bound violations across random masks in [B-, B+].
+    validations:
+      required: true
