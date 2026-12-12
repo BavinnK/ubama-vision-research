@@ -194,8 +194,8 @@ def wilson_confidence_interval(
     denom = 1.0 + z2 / total
     center = (p_hat + z2 / (2.0 * total)) / denom
     half_width = (z * math.sqrt((p_hat * (1.0 - p_hat) + z2 / (4.0 * total)) / total)) / denom
-    lower = max(0.0, center - half_width)
-    upper = min(1.0, center + half_width)
+    lower = 0.0 if successes == 0 else max(0.0, min(p_hat, center - half_width))
+    upper = 1.0 if successes == total else min(1.0, max(p_hat, center + half_width))
     std_err = math.sqrt(p_hat * (1.0 - p_hat) / total)
     return ConfidenceInterval(
         estimate=p_hat,
