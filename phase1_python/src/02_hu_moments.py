@@ -8,8 +8,13 @@ or PyTorch tensors via ``.tolist()``.
 
 from __future__ import annotations
 
+import importlib.util
 import math
+import statistics
+import sys
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 
@@ -268,3 +273,405 @@ def extract_hu_features(
         op_counter=op_counter,
     )
     return result.log_hu if use_log_transform else result.raw_hu
+
+
+def _load_metrics_module() -> Any:
+    """Load sibling phase1_python/src/metrics.py without requiring package setup."""
+    module_name = "ubama_metrics"
+    if module_name in sys.modules:
+        return sys.modules[module_name]
+    metrics_path = Path(__file__).resolve().with_name("metrics.py")
+    spec = importlib.util.spec_from_file_location(module_name, metrics_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load shared metrics harness from {metrics_path}.")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@dataclass(frozen=True)
+class HuClassifierConfig:
+    """Configuration for the M1 Hu Moments baseline classifier."""
+
+    classifier_type: str = "knn"
+    k_neighbors: int = 3
+    threshold: float | None = None
+    use_log_transform: bool = True
+    abs_phi7: bool = False
+    standardize: bool = True
+    reject_distance_threshold: float | None = None
+    reject_label: Any = None
+
+    def __post_init__(self) -> None:
+        if self.classifier_type not in {"knn", "nearest_centroid"}:
+            raise ValueError(
+                "classifier_type must be 'knn' or 'nearest_centroid', "
+                f"got {self.classifier_type!r}."
+            )
+        if self.k_neighbors < 1:
+            raise ValueError(f"k_neighbors must be >= 1, got {self.k_neighbors}.")
+        if self.reject_distance_threshold is not None and self.reject_distance_threshold < 0.0:
+            raise ValueError(
+                "reject_distance_threshold must be >= 0, "
+                f"got {self.reject_distance_threshold}."
+            )
+
+
+class HuMomentsClassifier:
+    """Deterministic k-NN or nearest-centroid classifier over 7D Hu features."""
+
+    def __init__(self, config: HuClassifierConfig | None = None) -> None:
+        self.config = config if config is not None else HuClassifierConfig()
+        self._is_fitted = False
+        self._feature_means: tuple[float, ...] = (0.0,) * 7
+        self._feature_stds: tuple[float, ...] = (1.0,) * 7
+        self._classes: tuple[Any, ...] = ()
+        self._train_features: list[tuple[float, ...]] = []
+        self._train_labels: list[Any] = []
+        self._centroids: dict[Any, tuple[float, ...]] = {}
+
+    def _standardize_vector(
+        self,
+        vec: tuple[float, ...],
+        op_counter: Any = None,
+    ) -> tuple[float, ...]:
+        if not self.config.standardize:
+            return vec
+        scaled = tuple(
+            (v - m) / s
+            for v, m, s in zip(vec, self._feature_means, self._feature_stds, strict=True)
+        )
+        if op_counter is not None:
+            op_counter.add_flops(14)
+        return scaled
+
+    @staticmethod
+    def _sq_euclidean(
+        a: tuple[float, ...],
+        b: tuple[float, ...],
+        op_counter: Any = None,
+    ) -> float:
+        dist_sq = 0.0
+        for x, y in zip(a, b, strict=True):
+            diff = x - y
+            dist_sq += diff * diff
+        if op_counter is not None:
+            op_counter.add_flops(21)
+        return dist_sq
+
+    def fit(
+        self,
+        images: Iterable[Any],
+        labels: Iterable[Any],
+    ) -> HuMomentsClassifier:
+        """Fit standardization statistics and prototypes/centroids from training splits."""
+        image_list = list(images)
+        label_list = (
+            labels.tolist() if hasattr(labels, "tolist") else list(labels)
+        )
+        if not image_list:
+            raise ValueError("Training images must not be empty.")
+        if len(image_list) != len(label_list):
+            raise ValueError(
+                f"Training images/labels length mismatch: {len(image_list)} != {len(label_list)}."
+            )
+        if self.config.reject_label is not None and any(
+            lbl == self.config.reject_label for lbl in label_list
+        ):
+            raise ValueError("Training labels must not contain reject_label.")
+
+        raw_feats = [
+            extract_hu_features(
+                img,
+                threshold=self.config.threshold,
+                use_log_transform=self.config.use_log_transform,
+                abs_phi7=self.config.abs_phi7,
+            )
+            for img in image_list
+        ]
+
+        if self.config.standardize:
+            means: list[float] = []
+            stds: list[float] = []
+            for dim in range(7):
+                col = [feat[dim] for feat in raw_feats]
+                means.append(statistics.fmean(col))
+                std_val = statistics.pstdev(col)
+                stds.append(std_val if std_val > 1e-12 else 1.0)
+            self._feature_means = tuple(means)
+            self._feature_stds = tuple(stds)
+        else:
+            self._feature_means = (0.0,) * 7
+            self._feature_stds = (1.0,) * 7
+
+        scaled_feats = [self._standardize_vector(feat) for feat in raw_feats]
+        self._train_features = scaled_feats
+        self._train_labels = list(label_list)
+        self._classes = tuple(dict.fromkeys(self._train_labels))
+
+        centroids: dict[Any, tuple[float, ...]] = {}
+        for cls in self._classes:
+            cls_vecs = [
+                feat
+                for feat, lbl in zip(scaled_feats, self._train_labels, strict=True)
+                if lbl == cls
+            ]
+            centroids[cls] = tuple(
+                statistics.fmean(vec[dim] for vec in cls_vecs) for dim in range(7)
+            )
+        self._centroids = centroids
+        self._is_fitted = True
+        return self
+
+    def predict_one(self, image: Any, op_counter: Any = None) -> Any:
+        """Predict class label (or reject_label) for a single image."""
+        if not self._is_fitted:
+            raise RuntimeError("HuMomentsClassifier must be fitted before calling predict_one.")
+
+        feat = extract_hu_features(
+            image,
+            threshold=self.config.threshold,
+            use_log_transform=self.config.use_log_transform,
+            abs_phi7=self.config.abs_phi7,
+            op_counter=op_counter,
+        )
+        vec = self._standardize_vector(feat, op_counter=op_counter)
+
+        if self.config.classifier_type == "nearest_centroid":
+            best_label = self._classes[0]
+            best_dist_sq = math.inf
+            for cls in self._classes:
+                dist_sq = self._sq_euclidean(vec, self._centroids[cls], op_counter=op_counter)
+                if op_counter is not None:
+                    op_counter.add_comparisons(1)
+                if dist_sq < best_dist_sq:
+                    best_dist_sq = dist_sq
+                    best_label = cls
+            nearest_dist = math.sqrt(best_dist_sq)
+        else:
+            dists = [
+                (self._sq_euclidean(vec, proto, op_counter=op_counter), idx, lbl)
+                for idx, (proto, lbl) in enumerate(
+                    zip(self._train_features, self._train_labels, strict=True)
+                )
+            ]
+            dists.sort(key=lambda item: (item[0], item[1]))
+            k = min(self.config.k_neighbors, len(dists))
+            top_k = dists[:k]
+            nearest_dist = math.sqrt(top_k[0][0])
+
+            vote_counts: dict[Any, int] = {}
+            dist_sums: dict[Any, float] = {}
+            for d_sq, _, lbl in top_k:
+                vote_counts[lbl] = vote_counts.get(lbl, 0) + 1
+                dist_sums[lbl] = dist_sums.get(lbl, 0.0) + d_sq
+            if op_counter is not None:
+                op_counter.add_comparisons(len(dists))
+
+            best_label = min(
+                vote_counts,
+                key=lambda lbl: (-vote_counts[lbl], dist_sums[lbl], self._classes.index(lbl)),
+            )
+
+        if self.config.reject_distance_threshold is not None:
+            if op_counter is not None:
+                op_counter.add_comparisons(1)
+            if nearest_dist > self.config.reject_distance_threshold:
+                return self.config.reject_label
+        return best_label
+
+    def predict(self, images: Iterable[Any], op_counter: Any = None) -> list[Any]:
+        """Predict class labels for an iterable of images."""
+        return [self.predict_one(img, op_counter=op_counter) for img in images]
+
+    def estimate_static_bytes(self) -> int:
+        """Estimate static float64 model footprint in bytes for MemoryReport."""
+        if not self._is_fitted:
+            return 0
+        n_vecs = (
+            len(self._centroids)
+            if self.config.classifier_type == "nearest_centroid"
+            else len(self._train_features)
+        )
+        # 7 float64s per stored prototype/centroid + mean & std vectors (14 float64s)
+        return (n_vecs * 7 + 14) * 8
+
+
+def evaluate_hu_baseline(
+    model: HuMomentsClassifier,
+    test_images: Sequence[Any],
+    test_labels: Iterable[Any],
+    *,
+    dataset_name: str = "synthetic",
+    labels: Iterable[Any] | None = None,
+    resolution_splits: Mapping[tuple[int, int], tuple[Sequence[Any], Iterable[Any]]] | None = None,
+    robustness_splits: (
+        Mapping[str, Mapping[Any, tuple[Sequence[Any], Iterable[Any]]]] | None
+    ) = None,
+    warmup: int = 1,
+    repeats: int = 1,
+    confidence: float = 0.95,
+    n_resamples: int = 1000,
+    seed: int = 42,
+) -> Any:
+    """Evaluate a fitted HuMomentsClassifier using the shared 13-metric harness."""
+    metrics_mod = _load_metrics_module()
+    test_img_list = list(test_images)
+    test_lbl_list = (
+        test_labels.tolist() if hasattr(test_labels, "tolist") else list(test_labels)
+    )
+    if not test_img_list:
+        raise ValueError("test_images must not be empty.")
+    if len(test_img_list) != len(test_lbl_list):
+        raise ValueError(
+            "test_images/test_labels length mismatch: "
+            f"{len(test_img_list)} != {len(test_lbl_list)}."
+        )
+
+    y_pred, latency_rep = metrics_mod.measure_latency(
+        model.predict_one,
+        test_img_list,
+        warmup=warmup,
+        repeats=repeats,
+        confidence=confidence,
+        seed=seed,
+    )
+    _, complexity_rep = metrics_mod.measure_ops(
+        lambda img, counter: model.predict_one(img, op_counter=counter),
+        test_img_list,
+        big_o="O(H*W)",
+        notes="M1 Hu Moments: 2-pass pixel moment sums + 7 invariants",
+    )
+    _, memory_rep = metrics_mod.measure_memory(
+        lambda: model.predict(test_img_list),
+        static_bytes=model.estimate_static_bytes(),
+    )
+
+    res_scalability = None
+    if resolution_splits:
+        res_points: list[Any] = []
+        for (height, width), (res_imgs, res_lbls) in resolution_splits.items():
+            res_img_list = list(res_imgs)
+            res_lbl_list = res_lbls.tolist() if hasattr(res_lbls, "tolist") else list(res_lbls)
+            res_pred, res_lat = metrics_mod.measure_latency(
+                model.predict_one,
+                res_img_list,
+                warmup=0,
+                repeats=1,
+                confidence=confidence,
+                seed=seed,
+            )
+            _, res_ops = metrics_mod.measure_ops(
+                lambda img, counter: model.predict_one(img, op_counter=counter),
+                res_img_list,
+                big_o="O(H*W)",
+            )
+            _, res_mem = metrics_mod.measure_memory(
+                lambda imgs=res_img_list: model.predict(imgs),
+                static_bytes=model.estimate_static_bytes(),
+            )
+            cls_rep = metrics_mod.compute_classification_metrics(
+                res_lbl_list,
+                res_pred,
+                labels=labels,
+                reject_label=model.config.reject_label,
+            )
+            res_points.append(
+                metrics_mod.ResolutionPoint(
+                    height=height,
+                    width=width,
+                    pixel_count=height * width,
+                    accuracy=cls_rep.accuracy,
+                    macro_f1=cls_rep.macro_f1,
+                    rejection_rate=cls_rep.rejection_rate,
+                    mean_ms_per_image=res_lat.mean_ms_per_image,
+                    ops_per_image=res_ops.ops_per_image,
+                    total_peak_mb=res_mem.total_peak_mb,
+                )
+            )
+        res_scalability = metrics_mod.evaluate_resolution_scalability(
+            res_points,
+            timing_metadata=latency_rep.timing_metadata,
+        )
+
+    rob_curves: dict[str, Any] = {}
+    if robustness_splits:
+        for pert, level_map in robustness_splits.items():
+            level_preds: dict[Any, tuple[list[Any], list[Any]]] = {}
+            for lvl, (lvl_imgs, lvl_lbls) in level_map.items():
+                lvl_lbl_list = (
+                    lvl_lbls.tolist() if hasattr(lvl_lbls, "tolist") else list(lvl_lbls)
+                )
+                lvl_pred = model.predict(lvl_imgs)
+                level_preds[lvl] = (lvl_lbl_list, lvl_pred)
+            rob_curves[pert] = metrics_mod.evaluate_robustness_curve(
+                pert,
+                level_preds,
+                labels=labels,
+                reject_label=model.config.reject_label,
+                confidence=confidence,
+                n_resamples=n_resamples,
+                seed=seed,
+            )
+
+    return metrics_mod.build_evaluation_report(
+        method_id="M1_HU",
+        dataset_name=dataset_name,
+        y_true=test_lbl_list,
+        y_pred=y_pred,
+        labels=labels,
+        reject_label=model.config.reject_label,
+        latency=latency_rep,
+        complexity=complexity_rep,
+        memory=memory_rep,
+        resolution_scalability=res_scalability,
+        robustness_curves=rob_curves,
+        confidence=confidence,
+        n_resamples=n_resamples,
+        seed=seed,
+    )
+
+
+def _get_bundle_field(bundle: Any, name: str, default: Any = None) -> Any:
+    if isinstance(bundle, Mapping):
+        return bundle.get(name, default)
+    return getattr(bundle, name, default)
+
+
+def evaluate_dataset_split(
+    split_bundle: Any,
+    config: HuClassifierConfig | None = None,
+    *,
+    warmup: int = 1,
+    repeats: int = 1,
+    confidence: float = 0.95,
+    n_resamples: int = 1000,
+    seed: int = 42,
+) -> tuple[HuMomentsClassifier, Any]:
+    """Fit and evaluate M1 Hu Moments on a split bundle (decoupled from P1-01)."""
+    train_images = _get_bundle_field(split_bundle, "train_images")
+    train_labels = _get_bundle_field(split_bundle, "train_labels")
+    test_images = _get_bundle_field(split_bundle, "test_images")
+    test_labels = _get_bundle_field(split_bundle, "test_labels")
+    if train_images is None or train_labels is None or test_images is None or test_labels is None:
+        raise ValueError(
+            "split_bundle must provide train_images, train_labels, test_images, and test_labels."
+        )
+
+    classifier = HuMomentsClassifier(config=config).fit(train_images, train_labels)
+    report = evaluate_hu_baseline(
+        classifier,
+        test_images,
+        test_labels,
+        dataset_name=_get_bundle_field(split_bundle, "dataset_name", "synthetic"),
+        labels=_get_bundle_field(split_bundle, "labels"),
+        resolution_splits=_get_bundle_field(split_bundle, "resolution_splits"),
+        robustness_splits=_get_bundle_field(split_bundle, "robustness_splits"),
+        warmup=warmup,
+        repeats=repeats,
+        confidence=confidence,
+        n_resamples=n_resamples,
+        seed=seed,
+    )
+    return classifier, report
