@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import math
 import sys
 from pathlib import Path
@@ -210,3 +211,130 @@ def test_hu_edge_cases_empty_rgb_threshold_and_array_like() -> None:
     res_rgb = hu.compute_hu_moments(rgb_rect, threshold=100.0)
     for v_a, v_b in zip(res_gray.raw_hu, res_rgb.raw_hu, strict=True):
         assert v_a == pytest.approx(v_b, rel=1e-12, abs=1e-12)
+
+
+def _build_synthetic_shape_dataset(
+    size: int = 64,
+) -> tuple[list[Any], list[str], list[Any], list[str]]:
+    c = size / 2.0
+    train_imgs = [
+        _make_circle(size, c, c, radius=14.0),
+        _make_circle(size, c - 4.0, c + 3.0, radius=18.0),
+        _make_rectangle(size, c, c, half_w=16.0, half_h=7.0, angle_deg=0.0),
+        _make_rectangle(size, c + 3.0, c - 2.0, half_w=18.0, half_h=8.0, angle_deg=25.0),
+        _make_triangle(size, c, c, scale=1.0, angle_deg=0.0),
+        _make_triangle(size, c - 3.0, c + 4.0, scale=1.2, angle_deg=40.0),
+        _make_l_shape(size, c, c, scale=1.1, angle_deg=0.0),
+        _make_l_shape(size, c + 2.0, c - 3.0, scale=1.3, angle_deg=90.0),
+    ]
+    train_lbls = [
+        "circle",
+        "circle",
+        "rectangle",
+        "rectangle",
+        "triangle",
+        "triangle",
+        "l_shape",
+        "l_shape",
+    ]
+    test_imgs = [
+        _make_circle(size, c + 5.0, c - 5.0, radius=16.0),
+        _make_rectangle(size, c - 4.0, c + 4.0, half_w=15.0, half_h=6.5, angle_deg=55.0),
+        _make_triangle(size, c + 4.0, c - 2.0, scale=1.1, angle_deg=110.0),
+        _make_l_shape(size, c - 3.0, c + 3.0, scale=1.2, angle_deg=180.0),
+    ]
+    test_lbls = ["circle", "rectangle", "triangle", "l_shape"]
+    return train_imgs, train_lbls, test_imgs, test_lbls
+
+
+def test_hu_classifier_knn_nearest_centroid_and_rejection() -> None:
+    train_imgs, train_lbls, test_imgs, test_lbls = _build_synthetic_shape_dataset(64)
+
+    knn = hu.HuMomentsClassifier(
+        hu.HuClassifierConfig(classifier_type="knn", k_neighbors=1)
+    ).fit(train_imgs, train_lbls)
+    knn_preds = knn.predict(test_imgs)
+    assert knn_preds == test_lbls
+
+    centroid_clf = hu.HuMomentsClassifier(
+        hu.HuClassifierConfig(classifier_type="nearest_centroid")
+    ).fit(train_imgs, train_lbls)
+    centroid_preds = centroid_clf.predict(test_imgs)
+    assert centroid_preds == test_lbls
+
+    # Tight rejection threshold rejects an empty/out-of-distribution image
+    rej_clf = hu.HuMomentsClassifier(
+        hu.HuClassifierConfig(
+            classifier_type="nearest_centroid",
+            reject_distance_threshold=0.5,
+            reject_label="REJECTED",
+        )
+    ).fit(train_imgs, train_lbls)
+    blank = [[0.0] * 64 for _ in range(64)]
+    assert rej_clf.predict_one(blank) == "REJECTED"
+
+
+def test_hu_op_counter_and_shared_evaluation_harness() -> None:
+    train_imgs, train_lbls, test_imgs, test_lbls = _build_synthetic_shape_dataset(64)
+    metrics_mod = hu._load_metrics_module()
+
+    with metrics_mod.OpCounter(big_o="O(H*W)", n_images=1) as counter:
+        feats = hu.extract_hu_features(test_imgs[0], op_counter=counter)
+        assert len(feats) == 7
+        assert counter.flops > 0
+        assert counter.memory_reads > 0
+        assert counter.comparisons > 0
+
+    imgs_32 = [_make_circle(32, 16.0, 16.0, 8.0), _make_rectangle(32, 16.0, 16.0, 9.0, 4.0)]
+    imgs_64 = [_make_circle(64, 32.0, 32.0, 16.0), _make_rectangle(64, 32.0, 32.0, 18.0, 8.0)]
+    split_bundle = {
+        "dataset_name": "synthetic_shapes",
+        "train_images": train_imgs,
+        "train_labels": train_lbls,
+        "test_images": test_imgs,
+        "test_labels": test_lbls,
+        "labels": ["circle", "rectangle", "triangle", "l_shape"],
+        "resolution_splits": {
+            (32, 32): (imgs_32, ["circle", "rectangle"]),
+            (64, 64): (imgs_64, ["circle", "rectangle"]),
+        },
+        "robustness_splits": {
+            "rotation": {
+                0: (test_imgs, test_lbls),
+                45: (
+                    [
+                        _make_circle(64, 32.0, 32.0, 16.0),
+                        _make_rectangle(64, 32.0, 32.0, 15.0, 6.5, angle_deg=45.0),
+                        _make_triangle(64, 32.0, 32.0, scale=1.1, angle_deg=45.0),
+                        _make_l_shape(64, 32.0, 32.0, scale=1.2, angle_deg=45.0),
+                    ],
+                    test_lbls,
+                ),
+            }
+        },
+    }
+
+    clf, report = hu.evaluate_dataset_split(
+        split_bundle,
+        config=hu.HuClassifierConfig(classifier_type="knn", k_neighbors=1),
+        warmup=1,
+        repeats=1,
+        n_resamples=60,
+        seed=42,
+    )
+    assert clf.estimate_static_bytes() > 0
+    assert report.method_id == "M1_HU"
+    assert report.dataset_name == "synthetic_shapes"
+    assert report.classification.accuracy == pytest.approx(1.0)
+    assert report.timing_metadata.is_embedded_timing is False
+    assert report.memory.is_embedded_memory is False
+    assert report.complexity.big_o == "O(H*W)"
+    assert report.complexity.total_ops > 0
+    assert len(report.resolution_scalability.points) == 2
+    assert [p.height for p in report.resolution_scalability.points] == [32, 64]
+    assert "rotation" in report.robustness_curves
+
+    encoded = json.dumps(report.to_dict())
+    decoded = json.loads(encoded)
+    assert decoded["method_id"] == "M1_HU"
+    assert decoded["timing_metadata"]["is_embedded_timing"] is False
