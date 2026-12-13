@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import math
 import sys
 from pathlib import Path
@@ -220,3 +221,143 @@ def test_zernike_edge_cases_otsu_polarity_and_validation() -> None:
         zm.compute_zernike_moments(mask, max_order=4, threshold="bad")
     with pytest.raises(ValueError, match="lut_mode"):
         zm.ZernikeClassifierConfig(lut_mode="invalid")
+
+
+def test_zernike_classifier_lut_modes_and_rejection() -> None:
+    ds = zm._load_dataset_prep_module()
+    samples = ds.generate_synthetic_dataset(
+        samples_per_class=5,
+        classes=("circle", "rectangle", "triangle", "star"),
+        resolution=(48, 48),
+        grayscale=False,
+        seed=42,
+    )
+    split = ds.stratified_split(samples, seed=42, dataset_name="synthetic_m2_cls")
+    train_x, train_y = split.get_images_and_labels("train")
+    test_x, test_y = split.get_images_and_labels("test")
+
+    for lut_mode in ("basis", "radial", "none"):
+        clf_knn = zm.ZernikeMomentsClassifier(
+            zm.ZernikeClassifierConfig(
+                max_order=6,
+                lut_mode=lut_mode,
+                lut_size=48,
+                n_radial_bins=256,
+                classifier_type="knn",
+                k_neighbors=1,
+            )
+        ).fit(train_x, train_y)
+        preds_knn = clf_knn.predict(test_x)
+        acc_knn = sum(p == t for p, t in zip(preds_knn, test_y, strict=True)) / len(test_y)
+        assert acc_knn >= 0.75
+
+        clf_cent = zm.ZernikeMomentsClassifier(
+            zm.ZernikeClassifierConfig(
+                max_order=6,
+                lut_mode=lut_mode,
+                lut_size=48,
+                n_radial_bins=256,
+                classifier_type="nearest_centroid",
+            )
+        ).fit(train_x, train_y)
+        preds_cent = clf_cent.predict(test_x)
+        assert len(preds_cent) == len(test_y)
+
+    rej_clf = zm.ZernikeMomentsClassifier(
+        zm.ZernikeClassifierConfig(
+            max_order=6,
+            lut_mode="basis",
+            lut_size=48,
+            classifier_type="nearest_centroid",
+            reject_distance_threshold=0.25,
+            reject_label="REJECTED",
+        )
+    ).fit(train_x, train_y)
+    blank = [[0.0] * 48 for _ in range(48)]
+    assert rej_clf.predict_one(blank) == "REJECTED"
+
+
+def test_benchmark_lut_vs_direct() -> None:
+    imgs = [
+        _make_l_shape(48, 24.0, 24.0, scale=1.0, angle_deg=0.0),
+        _make_rectangle(48, 24.0, 24.0, 10.0, 5.0, angle_deg=30.0),
+    ]
+    bench = zm.benchmark_lut_vs_direct(
+        imgs,
+        max_order=6,
+        threshold="otsu",
+        n_radial_bins=512,
+        warmup=0,
+        repeats=1,
+    )
+    assert bench["basis_lut"]["ops_per_image"] < bench["direct"]["ops_per_image"]
+    assert bench["radial_lut"]["ops_per_image"] < bench["direct"]["ops_per_image"]
+    assert bench["basis_lut"]["lut_bytes"] > 0
+    assert bench["radial_lut"]["lut_bytes"] > 0
+    assert bench["consistency"]["max_abs_diff_basis_vs_direct"] < 1e-11
+    assert bench["consistency"]["max_abs_diff_radial_vs_direct"] < 1e-3
+    assert bench["basis_lut"]["timing_metadata"]["is_embedded_timing"] is False
+
+
+def test_zernike_integration_with_01_dataset_preparation_and_cli(capsys: Any) -> None:
+    ds = zm._load_dataset_prep_module()
+    samples = ds.generate_synthetic_dataset(
+        samples_per_class=6,
+        classes=("circle", "rectangle", "triangle", "star"),
+        resolution=(64, 64),
+        grayscale=False,
+        seed=42,
+    )
+    split = ds.stratified_split(samples, seed=42, dataset_name="synthetic_m2_test")
+    res_sweep = ds.build_resolution_sweep(resolutions=[(32, 32), (64, 64)], samples=split.test[:4])
+    rot_sweep = ds.build_perturbation_sweep(split.test, "rotation", levels=[0.0, 45.0], seed=42)
+
+    clf, report = zm.evaluate_dataset_split(
+        split,
+        config=zm.ZernikeClassifierConfig(
+            max_order=6,
+            lut_mode="basis",
+            lut_size=48,
+            classifier_type="knn",
+            k_neighbors=1,
+        ),
+        resolution_splits=res_sweep,
+        robustness_splits={"rotation": rot_sweep},
+        warmup=0,
+        repeats=1,
+        n_resamples=40,
+        seed=42,
+    )
+    assert report.method_id == "M2_ZERNIKE"
+    assert report.dataset_name == "synthetic_m2_test"
+    assert report.classification.accuracy >= 0.5
+    assert report.timing_metadata.is_embedded_timing is False
+    assert report.memory.is_embedded_memory is False
+    assert report.memory.static_bytes >= clf.lut_nbytes() > 0
+    assert report.complexity.big_o == "O(M * H * W)"
+    assert report.complexity.total_ops > 0
+    assert len(report.resolution_scalability.points) == 2
+    assert "rotation" in report.robustness_curves
+
+    decoded = json.loads(json.dumps(report.to_dict()))
+    assert decoded["method_id"] == "M2_ZERNIKE"
+
+    rc = zm.main(
+        [
+            "--samples-per-class",
+            "4",
+            "--height",
+            "48",
+            "--width",
+            "48",
+            "--max-order",
+            "6",
+            "--lut-mode",
+            "basis",
+        ]
+    )
+    assert rc == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["method_id"] == "M2_ZERNIKE"
+    assert cli_out["lut_nbytes"] > 0
+    assert cli_out["is_embedded_timing"] is False
