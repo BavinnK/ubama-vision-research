@@ -338,3 +338,72 @@ def test_hu_op_counter_and_shared_evaluation_harness() -> None:
     decoded = json.loads(encoded)
     assert decoded["method_id"] == "M1_HU"
     assert decoded["timing_metadata"]["is_embedded_timing"] is False
+
+
+def test_hu_otsu_thresholding_background_polarity_and_validation() -> None:
+    clean_mask = _make_l_shape(64, 32.0, 32.0, scale=1.2)
+    ref = hu.compute_hu_moments(clean_mask)
+
+    # Non-zero dark background + bright foreground
+    bright_fg = [[210.0 if px > 0.5 else 25.0 for px in row] for row in clean_mask]
+    res_bright = hu.compute_hu_moments(bright_fg, threshold="otsu", auto_polarity=True)
+    assert not res_bright.is_empty
+    for a, b in zip(ref.raw_hu, res_bright.raw_hu, strict=True):
+        assert a == pytest.approx(b, rel=1e-12, abs=1e-12)
+
+    # Inverted polarity (bright background + dark foreground)
+    dark_fg = [[20.0 if px > 0.5 else 240.0 for px in row] for row in clean_mask]
+    res_dark = hu.compute_hu_moments(dark_fg, threshold="otsu", auto_polarity=True)
+    assert not res_dark.is_empty
+    for a, b in zip(ref.raw_hu, res_dark.raw_hu, strict=True):
+        assert a == pytest.approx(b, rel=1e-12, abs=1e-12)
+
+    # Constant non-zero image must be treated as empty under Otsu
+    constant_img = [[25.0] * 32 for _ in range(32)]
+    res_const = hu.compute_hu_moments(constant_img, threshold="otsu")
+    assert res_const.is_empty is True
+    assert res_const.m00 == 0.0
+
+    with pytest.raises(ValueError, match="Unsupported string threshold"):
+        hu.compute_hu_moments(clean_mask, threshold="invalid")
+    with pytest.raises(ValueError, match="Unsupported string threshold"):
+        hu.HuClassifierConfig(threshold="invalid")
+
+
+def test_hu_integration_with_01_dataset_preparation_and_cli(capsys: Any) -> None:
+    ds = hu._load_dataset_prep_module()
+    samples = ds.generate_synthetic_dataset(
+        samples_per_class=6,
+        classes=("circle", "rectangle", "triangle", "star"),
+        resolution=(64, 64),
+        grayscale=False,
+        seed=42,
+    )
+    split = ds.stratified_split(samples, seed=42, dataset_name="synthetic_m1_test")
+    res_sweep = ds.build_resolution_sweep(resolutions=[(32, 32), (64, 64)], samples=split.test[:4])
+    rot_sweep = ds.build_perturbation_sweep(split.test, "rotation", levels=[0.0, 45.0], seed=42)
+
+    _, report = hu.evaluate_dataset_split(
+        split,
+        config=hu.HuClassifierConfig(classifier_type="knn", k_neighbors=1),
+        resolution_splits=res_sweep,
+        robustness_splits={"rotation": rot_sweep},
+        warmup=0,
+        repeats=1,
+        n_resamples=40,
+        seed=42,
+    )
+    assert report.method_id == "M1_HU"
+    assert report.dataset_name == "synthetic_m1_test"
+    assert report.classification.accuracy >= 0.5
+    assert report.timing_metadata.is_embedded_timing is False
+    assert len(report.resolution_scalability.points) == 2
+    assert "rotation" in report.robustness_curves
+    decoded = json.loads(json.dumps(report.to_dict()))
+    assert decoded["dataset_name"] == "synthetic_m1_test"
+
+    rc = hu.main(["--samples-per-class", "4", "--height", "48", "--width", "48"])
+    assert rc == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["method_id"] == "M1_HU"
+    assert cli_out["is_embedded_timing"] is False
