@@ -7,6 +7,7 @@ stress perturbations, and sweep builders compatible with ``metrics.py``.
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import random
@@ -1302,3 +1303,1096 @@ def load_mpeg7_shapes(
             dataset_name="mpeg7",
         )
     return samples
+
+
+DEFAULT_PERTURBATION_LEVELS: dict[str, tuple[float | int, ...]] = {
+    "rotation": (0.0, 30.0, 60.0, 90.0, 135.0, 180.0),
+    "noise": (0.0, 0.02, 0.05, 0.10, 0.15, 0.20),
+    "illumination": (0.0, 0.2, 0.4, 0.6, 0.8),
+    "partial_occlusion": (0.0, 0.10, 0.20, 0.30, 0.40),
+    "motion_blur": (1, 3, 5, 7, 9),
+}
+
+
+def _normalize_color(
+    color: int | Sequence[int],
+    grayscale: bool,
+) -> int | tuple[int, int, int]:
+    if grayscale:
+        if isinstance(color, (int, float)):
+            return _clamp_u8(float(color))
+        if len(color) == 3:
+            return _clamp_u8(0.299 * color[0] + 0.587 * color[1] + 0.114 * color[2])
+        raise ValueError(f"Expected int or 3-tuple color, got {color!r}.")
+    if isinstance(color, (int, float)):
+        v = _clamp_u8(float(color))
+        return (v, v, v)
+    if len(color) == 3:
+        return (_clamp_u8(float(color[0])), _clamp_u8(float(color[1])), _clamp_u8(float(color[2])))
+    raise ValueError(f"Expected int or 3-tuple RGB color, got {color!r}.")
+
+
+def _shape_polygon_vertices(shape_name: str, radius: float) -> list[tuple[float, float]]:
+    """Return local (x, y) vertices for polygonal geometric shape classes."""
+    if shape_name == "triangle":
+        return [
+            (radius * math.cos(-math.pi / 2.0 + 2.0 * math.pi * i / 3.0),
+             radius * math.sin(-math.pi / 2.0 + 2.0 * math.pi * i / 3.0))
+            for i in range(3)
+        ]
+    if shape_name == "pentagon":
+        return [
+            (radius * math.cos(-math.pi / 2.0 + 2.0 * math.pi * i / 5.0),
+             radius * math.sin(-math.pi / 2.0 + 2.0 * math.pi * i / 5.0))
+            for i in range(5)
+        ]
+    if shape_name == "hexagon":
+        return [
+            (radius * math.cos(2.0 * math.pi * i / 6.0),
+             radius * math.sin(2.0 * math.pi * i / 6.0))
+            for i in range(6)
+        ]
+    if shape_name == "diamond":
+        rx = 0.62 * radius
+        ry = radius
+        return [(0.0, -ry), (rx, 0.0), (0.0, ry), (-rx, 0.0)]
+    if shape_name == "star":
+        inner = 0.42 * radius
+        verts: list[tuple[float, float]] = []
+        for i in range(10):
+            r = radius if i % 2 == 0 else inner
+            theta = -math.pi / 2.0 + i * math.pi / 5.0
+            verts.append((r * math.cos(theta), r * math.sin(theta)))
+        return verts
+    raise ValueError(f"Unsupported polygon shape {shape_name!r}.")
+
+
+def _point_in_polygon_scalar(
+    x: float,
+    y: float,
+    verts: Sequence[tuple[float, float]],
+) -> bool:
+    inside = False
+    n = len(verts)
+    j = n - 1
+    for i in range(n):
+        xi, yi = verts[i]
+        xj, yj = verts[j]
+        if (yi > y) != (yj > y):
+            x_inter = xi + (y - yi) * (xj - xi) / (yj - yi)
+            if x < x_inter:
+                inside = not inside
+        j = i
+    return inside
+
+
+def render_geometric_shape(
+    shape_name: str,
+    resolution: tuple[int, int] = DEFAULT_RESOLUTION,
+    size_ratio: float = 0.30,
+    center_offset: tuple[float, float] = (0.0, 0.0),
+    rotation_deg: float = 0.0,
+    color: int | Sequence[int] = (230, 230, 230),
+    background: int | Sequence[int] = (20, 20, 20),
+    grayscale: bool = False,
+) -> ImageArray:
+    """Deterministically rasterize a single clean geometric shape onto a uint8 canvas."""
+    shape_key = shape_name.strip().lower()
+    if shape_key not in GEOMETRIC_SHAPE_CLASSES:
+        raise ValueError(
+            f"Unsupported shape {shape_name!r}; expected one of {GEOMETRIC_SHAPE_CLASSES}."
+        )
+    height, width = validate_resolution(resolution)
+    if not (0.05 <= size_ratio <= 0.49):
+        raise ValueError(f"size_ratio must be in [0.05, 0.49], got {size_ratio}.")
+
+    radius = max(2.0, size_ratio * min(height, width))
+    dy_frac, dx_frac = float(center_offset[0]), float(center_offset[1])
+    cy = (height - 1) / 2.0 + dy_frac * height
+    cx = (width - 1) / 2.0 + dx_frac * width
+
+    rad = math.radians(-rotation_deg)
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
+
+    fg = _normalize_color(color, grayscale=grayscale)
+    bg = _normalize_color(background, grayscale=grayscale)
+
+    if np is not None:
+        ys, xs = np.mgrid[0:height, 0:width]
+        dx = xs.astype(np.float64) - cx
+        dy = ys.astype(np.float64) - cy
+        lx = dx * cos_a - dy * sin_a
+        ly = dx * sin_a + dy * cos_a
+
+        if shape_key == "circle":
+            mask = (lx * lx + ly * ly) <= (radius * radius)
+        elif shape_key == "ellipse":
+            rx = radius
+            ry = 0.55 * radius
+            mask = ((lx / rx) ** 2 + (ly / ry) ** 2) <= 1.0
+        elif shape_key == "square":
+            half = 0.85 * radius
+            mask = (np.abs(lx) <= half) & (np.abs(ly) <= half)
+        elif shape_key == "rectangle":
+            half_w = radius
+            half_h = 0.52 * radius
+            mask = (np.abs(lx) <= half_w) & (np.abs(ly) <= half_h)
+        else:
+            verts = _shape_polygon_vertices(shape_key, radius)
+            mask = np.zeros((height, width), dtype=bool)
+            n_verts = len(verts)
+            j = n_verts - 1
+            for i in range(n_verts):
+                xi, yi = verts[i]
+                xj, yj = verts[j]
+                cond = (yi > ly) != (yj > ly)
+                if np.any(cond):
+                    x_inter = xi + (ly[cond] - yi) * (xj - xi) / (yj - yi)
+                    flip = np.zeros_like(mask)
+                    flip[cond] = lx[cond] < x_inter
+                    mask ^= flip
+                j = i
+
+        if grayscale:
+            canvas = np.full((height, width), int(bg), dtype=np.uint8)
+            canvas[mask] = int(fg)
+            return canvas
+        bg_rgb = bg if isinstance(bg, tuple) else (bg, bg, bg)
+        fg_rgb = fg if isinstance(fg, tuple) else (fg, fg, fg)
+        canvas = np.empty((height, width, 3), dtype=np.uint8)
+        canvas[:, :, 0] = bg_rgb[0]
+        canvas[:, :, 1] = bg_rgb[1]
+        canvas[:, :, 2] = bg_rgb[2]
+        canvas[mask] = fg_rgb
+        return canvas
+
+    # Pure-stdlib deterministic fallback
+    verts_list = (
+        _shape_polygon_vertices(shape_key, radius)
+        if shape_key not in {"circle", "ellipse", "square", "rectangle"}
+        else []
+    )
+    r2 = radius * radius
+    ry_ell = 0.55 * radius
+    half_sq = 0.85 * radius
+    half_rh = 0.52 * radius
+
+    channels = 1 if grayscale else 3
+    out_buf = bytearray(height * width * channels)
+    bg_rgb = bg if isinstance(bg, tuple) else (int(bg), int(bg), int(bg))
+    fg_rgb = fg if isinstance(fg, tuple) else (int(fg), int(fg), int(fg))
+    dst = 0
+
+    for y in range(height):
+        dy = y - cy
+        for x in range(width):
+            dx = x - cx
+            lx = dx * cos_a - dy * sin_a
+            ly = dx * sin_a + dy * cos_a
+            if shape_key == "circle":
+                inside = (lx * lx + ly * ly) <= r2
+            elif shape_key == "ellipse":
+                inside = ((lx / radius) ** 2 + (ly / ry_ell) ** 2) <= 1.0
+            elif shape_key == "square":
+                inside = abs(lx) <= half_sq and abs(ly) <= half_sq
+            elif shape_key == "rectangle":
+                inside = abs(lx) <= radius and abs(ly) <= half_rh
+            else:
+                inside = _point_in_polygon_scalar(lx, ly, verts_list)
+
+            if grayscale:
+                out_buf[dst] = int(fg) if inside else int(bg)
+                dst += 1
+            else:
+                pix = fg_rgb if inside else bg_rgb
+                out_buf[dst] = pix[0]
+                out_buf[dst + 1] = pix[1]
+                out_buf[dst + 2] = pix[2]
+                dst += 3
+
+    shape_tuple: tuple[int, ...] = (height, width) if grayscale else (height, width, 3)
+    return _image_from_buffer(out_buf, shape_tuple)
+
+
+def generate_synthetic_dataset(
+    samples_per_class: int = 20,
+    classes: Sequence[str] = GEOMETRIC_SHAPE_CLASSES,
+    resolution: tuple[int, int] = DEFAULT_RESOLUTION,
+    grayscale: bool = False,
+    seed: int = DEFAULT_SEED,
+    size_range: tuple[float, float] = (0.20, 0.36),
+    rotation_range: tuple[float, float] = (0.0, 360.0),
+    position_jitter: float = 0.12,
+    vary_color: bool = True,
+    dataset_name: str = "synthetic",
+) -> list[DatasetSample]:
+    """Generate a deterministic synthetic geometric shape dataset.
+
+    Produces identical images and metadata for the same ``seed`` so M1-M4 are
+    evaluated under strictly matched shape, pose, color, and resolution conditions.
+    """
+    if samples_per_class <= 0:
+        raise ValueError(f"samples_per_class must be positive, got {samples_per_class}.")
+    target_res = validate_resolution(resolution)
+    if not classes:
+        raise ValueError("classes must not be empty.")
+    normalized_classes = tuple(c.strip().lower() for c in classes)
+    for cls_name in normalized_classes:
+        if cls_name not in GEOMETRIC_SHAPE_CLASSES:
+            raise ValueError(
+                f"Unknown synthetic shape class {cls_name!r}; "
+                f"expected subset of {GEOMETRIC_SHAPE_CLASSES}."
+            )
+    if size_range[0] <= 0.0 or size_range[0] > size_range[1] or size_range[1] > 0.49:
+        raise ValueError(f"Invalid size_range {size_range}; must satisfy 0 < lo <= hi <= 0.49.")
+    if position_jitter < 0.0:
+        raise ValueError(f"position_jitter must be >= 0, got {position_jitter}.")
+
+    height, width = target_res
+    rng = random.Random(seed)
+    samples: list[DatasetSample] = []
+
+    for label_idx, cls_name in enumerate(normalized_classes):
+        for idx in range(samples_per_class):
+            size_ratio = rng.uniform(size_range[0], size_range[1])
+            rotation_deg = rng.uniform(rotation_range[0], rotation_range[1])
+
+            radius_px = size_ratio * min(height, width)
+            max_dy = max(0.0, min(position_jitter, 0.5 - (radius_px / height) - 0.05))
+            max_dx = max(0.0, min(position_jitter, 0.5 - (radius_px / width) - 0.05))
+            dy_frac = rng.uniform(-max_dy, max_dy) if max_dy > 0.0 else 0.0
+            dx_frac = rng.uniform(-max_dx, max_dx) if max_dx > 0.0 else 0.0
+
+            if grayscale:
+                if vary_color:
+                    bg_val = rng.randint(5, 45)
+                    fg_val = rng.randint(max(bg_val + 110, 155), 250)
+                else:
+                    bg_val = 20
+                    fg_val = 230
+                fg_color: int | tuple[int, int, int] = fg_val
+                bg_color: int | tuple[int, int, int] = bg_val
+            else:
+                if vary_color:
+                    bg_color = (rng.randint(5, 45), rng.randint(5, 45), rng.randint(5, 45))
+                    fg_color = (rng.randint(135, 250), rng.randint(135, 250), rng.randint(135, 250))
+                else:
+                    bg_color = (20, 20, 20)
+                    fg_color = (230, 230, 230)
+
+            img = render_geometric_shape(
+                shape_name=cls_name,
+                resolution=target_res,
+                size_ratio=size_ratio,
+                center_offset=(dy_frac, dx_frac),
+                rotation_deg=rotation_deg,
+                color=fg_color,
+                background=bg_color,
+                grayscale=grayscale,
+            )
+            samples.append(
+                DatasetSample(
+                    sample_id=f"{dataset_name}:{cls_name}:{idx:05d}",
+                    image=img,
+                    label=label_idx,
+                    class_name=cls_name,
+                    dataset_name=dataset_name,
+                    resolution=target_res,
+                    perturbation=PerturbationConfig(perturbation_type="none", severity=0.0),
+                    source_path=None,
+                    metadata={
+                        "size_ratio": size_ratio,
+                        "rotation_deg": rotation_deg,
+                        "center_offset": [dy_frac, dx_frac],
+                        "color": list(fg_color) if isinstance(fg_color, tuple) else fg_color,
+                        "background": list(bg_color) if isinstance(bg_color, tuple) else bg_color,
+                        "seed": int(seed),
+                    },
+                )
+            )
+    return samples
+
+
+def _derive_rngs(
+    rng: Any = None,
+    seed: int | None = None,
+) -> tuple[random.Random, Any]:
+    """Normalize caller RNG/seed into (stdlib_rng, optional_numpy_rng)."""
+    if rng is None:
+        resolved_seed = DEFAULT_SEED if seed is None else int(seed)
+        py_rng = random.Random(resolved_seed)
+        np_rng = np.random.default_rng(resolved_seed) if np is not None else None
+        return py_rng, np_rng
+    if isinstance(rng, int) and not isinstance(rng, bool):
+        py_rng = random.Random(rng)
+        np_rng = np.random.default_rng(rng) if np is not None else None
+        return py_rng, np_rng
+    if isinstance(rng, random.Random):
+        derived_seed = rng.randrange(0, 2**32)
+        np_rng = np.random.default_rng(derived_seed) if np is not None else None
+        return rng, np_rng
+    if np is not None and isinstance(rng, (np.random.Generator, np.random.RandomState)):
+        derived_seed = (
+            int(rng.integers(0, 2**31 - 1))
+            if isinstance(rng, np.random.Generator)
+            else int(rng.randint(0, 2**31 - 1))
+        )
+        return random.Random(derived_seed), rng
+    raise TypeError(
+        f"Unsupported rng type {type(rng).__name__!r}; "
+        "expected None, int, random.Random, or numpy Generator/RandomState."
+    )
+
+
+def apply_rotation(
+    image: ImageArray,
+    angle_deg: float,
+    border_value: int | Sequence[int] | None = None,
+) -> ImageArray:
+    """Rotate a uint8 image counter-clockwise around its center by ``angle_deg`` degrees.
+
+    Acts as an exact identity copy when ``angle_deg % 360 == 0``.
+    """
+    arr = as_uint8_image(image)
+    angle = float(angle_deg)
+    if not math.isfinite(angle):
+        raise ValueError(f"angle_deg must be finite, got {angle_deg!r}.")
+    mod_angle = angle % 360.0
+    if math.isclose(mod_angle, 0.0, abs_tol=1e-9) or math.isclose(mod_angle, 360.0, abs_tol=1e-9):
+        return arr.copy()
+
+    height, width = int(arr.shape[0]), int(arr.shape[1])
+    is_gray = len(arr.shape) == 2
+
+    if border_value is None:
+        if is_gray:
+            border_gray = int(arr[0, 0])
+            border_rgb = (border_gray, border_gray, border_gray)
+        else:
+            px0 = arr[0, 0]
+            border_rgb = (int(px0[0]), int(px0[1]), int(px0[2]))
+            border_gray = border_rgb[0]
+    else:
+        norm = _normalize_color(border_value, grayscale=is_gray)
+        if is_gray:
+            border_gray = int(norm) if not isinstance(norm, tuple) else int(norm[0])
+            border_rgb = (border_gray, border_gray, border_gray)
+        else:
+            border_rgb = norm if isinstance(norm, tuple) else (int(norm), int(norm), int(norm))
+            border_gray = border_rgb[0]
+
+    if cv2 is not None and np is not None and isinstance(arr, np.ndarray):
+        center = ((width - 1) / 2.0, (height - 1) / 2.0)
+        mat = cv2.getRotationMatrix2D(center, angle, 1.0)
+        bval: Any = border_gray if is_gray else border_rgb
+        rotated = cv2.warpAffine(
+            arr,
+            mat,
+            (width, height),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=bval,
+        )
+        return as_uint8_image(rotated)
+
+    cy = (height - 1) / 2.0
+    cx = (width - 1) / 2.0
+    rad = math.radians(angle)
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
+
+    if np is not None and isinstance(arr, np.ndarray):
+        ys, xs = np.mgrid[0:height, 0:width]
+        dx = xs.astype(np.float64) - cx
+        dy = ys.astype(np.float64) - cy
+        # Counter-clockwise image rotation in image coordinates (y downwards)
+        src_x = cx + dx * cos_a - dy * sin_a
+        src_y = cy + dx * sin_a + dy * cos_a
+        valid = (src_x >= 0.0) & (src_x <= width - 1.0) & (src_y >= 0.0) & (src_y <= height - 1.0)
+
+        sx_clamped = np.clip(src_x, 0.0, width - 1.0)
+        sy_clamped = np.clip(src_y, 0.0, height - 1.0)
+        x0 = np.floor(sx_clamped).astype(np.int64)
+        y0 = np.floor(sy_clamped).astype(np.int64)
+        x1 = np.minimum(x0 + 1, width - 1)
+        y1 = np.minimum(y0 + 1, height - 1)
+        wx = sx_clamped - x0
+        wy = sy_clamped - y0
+
+        src_f = arr.astype(np.float64)
+        if is_gray:
+            val = (
+                src_f[y0, x0] * (1.0 - wx) * (1.0 - wy)
+                + src_f[y0, x1] * wx * (1.0 - wy)
+                + src_f[y1, x0] * (1.0 - wx) * wy
+                + src_f[y1, x1] * wx * wy
+            )
+            out = np.where(valid, val, float(border_gray))
+        else:
+            wx3 = wx[:, :, np.newaxis]
+            wy3 = wy[:, :, np.newaxis]
+            val = (
+                src_f[y0, x0, :] * (1.0 - wx3) * (1.0 - wy3)
+                + src_f[y0, x1, :] * wx3 * (1.0 - wy3)
+                + src_f[y1, x0, :] * (1.0 - wx3) * wy3
+                + src_f[y1, x1, :] * wx3 * wy3
+            )
+            bg_arr = np.array(border_rgb, dtype=np.float64).reshape((1, 1, 3))
+            out = np.where(valid[:, :, np.newaxis], val, bg_arr)
+        return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+    buf, shape = _image_to_buffer(arr)
+    channels = 1 if is_gray else 3
+    out_buf = bytearray(height * width * channels)
+    dst = 0
+    for y in range(height):
+        dy = y - cy
+        for x in range(width):
+            dx = x - cx
+            sx = cx + dx * cos_a - dy * sin_a
+            sy = cy + dx * sin_a + dy * cos_a
+            if sx < 0.0 or sx > width - 1.0 or sy < 0.0 or sy > height - 1.0:
+                if is_gray:
+                    out_buf[dst] = border_gray
+                    dst += 1
+                else:
+                    out_buf[dst] = border_rgb[0]
+                    out_buf[dst + 1] = border_rgb[1]
+                    out_buf[dst + 2] = border_rgb[2]
+                    dst += 3
+                continue
+            x0 = int(math.floor(sx))
+            y0 = int(math.floor(sy))
+            x1 = min(x0 + 1, width - 1)
+            y1 = min(y0 + 1, height - 1)
+            wx = sx - x0
+            wy = sy - y0
+            i00 = (y0 * width + x0) * channels
+            i01 = (y0 * width + x1) * channels
+            i10 = (y1 * width + x0) * channels
+            i11 = (y1 * width + x1) * channels
+            for ch in range(channels):
+                top = buf[i00 + ch] * (1.0 - wx) + buf[i01 + ch] * wx
+                bot = buf[i10 + ch] * (1.0 - wx) + buf[i11 + ch] * wx
+                out_buf[dst] = _clamp_u8(top * (1.0 - wy) + bot * wy)
+                dst += 1
+    return _image_from_buffer(out_buf, shape)
+
+
+def apply_noise(
+    image: ImageArray,
+    level: float,
+    mode: str = "gaussian",
+    rng: Any = None,
+    seed: int | None = None,
+) -> ImageArray:
+    """Apply deterministic Gaussian or salt-and-pepper noise to a uint8 image.
+
+    For ``mode="gaussian"``, ``level`` in ``[0, 1]`` is normalized std (``sigma = level * 255``),
+    and values ``> 1`` are interpreted directly as pixel-intensity standard deviation.
+    For ``mode="salt_pepper"``, ``level`` in ``[0, 1]`` is the fraction of corrupted pixels.
+    Acts as an exact identity copy when ``level == 0``.
+    """
+    arr = as_uint8_image(image)
+    if mode not in {"gaussian", "salt_pepper"}:
+        raise ValueError(f"Unsupported noise mode {mode!r}; use 'gaussian' or 'salt_pepper'.")
+    lvl = float(level)
+    if not math.isfinite(lvl) or lvl < 0.0:
+        raise ValueError(f"Noise level must be finite and >= 0, got {level!r}.")
+    if mode == "salt_pepper" and lvl > 1.0:
+        raise ValueError(f"salt_pepper noise level must be in [0, 1], got {level!r}.")
+    if lvl == 0.0:
+        return arr.copy()
+
+    py_rng, np_rng = _derive_rngs(rng=rng, seed=seed)
+
+    if np is not None and isinstance(arr, np.ndarray) and np_rng is not None:
+        if mode == "gaussian":
+            sigma = lvl * 255.0 if lvl <= 1.0 else lvl
+            noise = np_rng.normal(0.0, sigma, size=arr.shape)
+            return np.clip(np.rint(arr.astype(np.float64) + noise), 0, 255).astype(np.uint8)
+
+        height, width = arr.shape[0], arr.shape[1]
+        u = np_rng.random((height, width))
+        out = arr.copy()
+        salt_mask = u < (lvl * 0.5)
+        pepper_mask = (u >= (lvl * 0.5)) & (u < lvl)
+        out[salt_mask] = 255
+        out[pepper_mask] = 0
+        return out
+
+    buf, shape = _image_to_buffer(arr)
+    out_buf = bytearray(buf)
+    if mode == "gaussian":
+        sigma = lvl * 255.0 if lvl <= 1.0 else lvl
+        for i in range(len(out_buf)):
+            out_buf[i] = _clamp_u8(out_buf[i] + py_rng.gauss(0.0, sigma))
+        return _image_from_buffer(out_buf, shape)
+
+    height, width = shape[0], shape[1]
+    channels = 1 if len(shape) == 2 else 3
+    half_lvl = lvl * 0.5
+    for px in range(height * width):
+        u = py_rng.random()
+        if u < half_lvl:
+            base = px * channels
+            for ch in range(channels):
+                out_buf[base + ch] = 255
+        elif u < lvl:
+            base = px * channels
+            for ch in range(channels):
+                out_buf[base + ch] = 0
+    return _image_from_buffer(out_buf, shape)
+
+
+def apply_illumination(
+    image: ImageArray,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+    gradient: float = 0.0,
+    gradient_angle_deg: float = 0.0,
+) -> ImageArray:
+    """Apply contrast (``alpha``), brightness (``beta``), and optional directional gradient shift.
+
+    Computes ``clip(round(alpha * image + beta + gradient_field), 0, 255)`` as uint8.
+    Acts as an exact identity copy when ``alpha == 1.0``, ``beta == 0.0``, and ``gradient == 0.0``.
+    """
+    arr = as_uint8_image(image)
+    a = float(alpha)
+    b = float(beta)
+    g = float(gradient)
+    if not (math.isfinite(a) and math.isfinite(b) and math.isfinite(g)):
+        raise ValueError("alpha, beta, and gradient must be finite numbers.")
+    if a < 0.0:
+        raise ValueError(f"alpha (contrast gain) must be >= 0, got {alpha!r}.")
+    if a == 1.0 and b == 0.0 and g == 0.0:
+        return arr.copy()
+
+    height, width = int(arr.shape[0]), int(arr.shape[1])
+    amp = g * 127.5 if abs(g) <= 1.0 else g
+    rad = math.radians(float(gradient_angle_deg))
+    cos_g = math.cos(rad)
+    sin_g = math.sin(rad)
+
+    if np is not None and isinstance(arr, np.ndarray):
+        out = arr.astype(np.float64) * a + b
+        if g != 0.0:
+            yn = np.linspace(-1.0, 1.0, height, dtype=np.float64)[:, np.newaxis]
+            xn = np.linspace(-1.0, 1.0, width, dtype=np.float64)[np.newaxis, :]
+            proj = xn * cos_g + yn * sin_g
+            max_abs = float(np.max(np.abs(proj)))
+            if max_abs > 0.0:
+                proj = proj / max_abs
+            grad_field = proj * amp
+            if arr.ndim == 3:
+                out = out + grad_field[:, :, np.newaxis]
+            else:
+                out = out + grad_field
+        return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+    buf, shape = _image_to_buffer(arr)
+    channels = 1 if len(shape) == 2 else 3
+    out_buf = bytearray(len(buf))
+    max_proj = abs(cos_g) + abs(sin_g)
+    if max_proj == 0.0:
+        max_proj = 1.0
+
+    dst = 0
+    for y in range(height):
+        yn = 0.0 if height == 1 else (2.0 * y / (height - 1) - 1.0)
+        for x in range(width):
+            xn = 0.0 if width == 1 else (2.0 * x / (width - 1) - 1.0)
+            g_shift = ((xn * cos_g + yn * sin_g) / max_proj) * amp if g != 0.0 else 0.0
+            for _ in range(channels):
+                out_buf[dst] = _clamp_u8(buf[dst] * a + b + g_shift)
+                dst += 1
+    return _image_from_buffer(out_buf, shape)
+
+
+def apply_partial_occlusion(
+    image: ImageArray,
+    fraction: float,
+    rng: Any = None,
+    seed: int | None = None,
+    fill_value: int | Sequence[int] = 0,
+) -> ImageArray:
+    """Apply a deterministic rectangular partial occlusion covering ``fraction`` of image area.
+
+    Anchors the occluder so it overlaps active foreground content when present.
+    Acts as an exact identity copy when ``fraction == 0``.
+    """
+    arr = as_uint8_image(image)
+    frac = float(fraction)
+    if not math.isfinite(frac) or not (0.0 <= frac <= 1.0):
+        raise ValueError(f"Occlusion fraction must be in [0, 1], got {fraction!r}.")
+    if frac == 0.0:
+        return arr.copy()
+
+    height, width = int(arr.shape[0]), int(arr.shape[1])
+    is_gray = len(arr.shape) == 2
+    fill = _normalize_color(fill_value, grayscale=is_gray)
+    py_rng, _ = _derive_rngs(rng=rng, seed=seed)
+
+    side_scale = math.sqrt(frac)
+    occ_h = max(1, min(height, int(round(height * side_scale))))
+    occ_w = max(1, min(width, int(round(width * side_scale))))
+
+    # Locate active pixels distinct from fill_value so occlusion measurably hits content
+    if np is not None and isinstance(arr, np.ndarray):
+        if is_gray:
+            active_ys, active_xs = np.nonzero(arr != int(fill))
+        else:
+            fill_rgb = np.array(fill, dtype=np.uint8).reshape((1, 1, 3))
+            active_ys, active_xs = np.nonzero(np.any(arr != fill_rgb, axis=2))
+        if active_ys.size > 0:
+            min_y, max_y = int(active_ys.min()), int(active_ys.max())
+            min_x, max_x = int(active_xs.min()), int(active_xs.max())
+        else:
+            min_y, max_y = 0, height - 1
+            min_x, max_x = 0, width - 1
+    else:
+        buf, _ = _image_to_buffer(arr)
+        min_y, max_y = height, -1
+        min_x, max_x = width, -1
+        channels = 1 if is_gray else 3
+        fill_rgb_t = fill if isinstance(fill, tuple) else (int(fill), int(fill), int(fill))
+        for y in range(height):
+            for x in range(width):
+                idx = (y * width + x) * channels
+                differs = (
+                    buf[idx] != int(fill)
+                    if is_gray
+                    else (
+                        buf[idx] != fill_rgb_t[0]
+                        or buf[idx + 1] != fill_rgb_t[1]
+                        or buf[idx + 2] != fill_rgb_t[2]
+                    )
+                )
+                if differs:
+                    if y < min_y:
+                        min_y = y
+                    if y > max_y:
+                        max_y = y
+                    if x < min_x:
+                        min_x = x
+                    if x > max_x:
+                        max_x = x
+        if max_y < min_y:
+            min_y, max_y = 0, height - 1
+            min_x, max_x = 0, width - 1
+
+    # Choose top-left corner such that the occluder overlaps the active bounding box
+    y_lo = max(0, min_y - occ_h + 1)
+    y_hi = min(height - occ_h, max_y)
+    x_lo = max(0, min_x - occ_w + 1)
+    x_hi = min(width - occ_w, max_x)
+    y0 = py_rng.randint(y_lo, y_hi) if y_lo <= y_hi else max(0, min(height - occ_h, min_y))
+    x0 = py_rng.randint(x_lo, x_hi) if x_lo <= x_hi else max(0, min(width - occ_w, min_x))
+
+    if np is not None and isinstance(arr, np.ndarray):
+        out = arr.copy()
+        out[y0 : y0 + occ_h, x0 : x0 + occ_w] = fill
+        return out
+
+    buf, shape = _image_to_buffer(arr)
+    out_buf = bytearray(buf)
+    channels = 1 if is_gray else 3
+    fill_rgb_t = fill if isinstance(fill, tuple) else (int(fill), int(fill), int(fill))
+    for y in range(y0, y0 + occ_h):
+        for x in range(x0, x0 + occ_w):
+            idx = (y * width + x) * channels
+            if is_gray:
+                out_buf[idx] = int(fill)
+            else:
+                out_buf[idx] = fill_rgb_t[0]
+                out_buf[idx + 1] = fill_rgb_t[1]
+                out_buf[idx + 2] = fill_rgb_t[2]
+    return _image_from_buffer(out_buf, shape)
+
+
+def _motion_blur_taps(kernel_size: int, angle_deg: float) -> list[tuple[int, int, float]]:
+    """Build normalized sparse (dy, dx, weight) taps for a linear motion-blur PSF."""
+    rad = math.radians(float(angle_deg))
+    cos_a = math.cos(rad)
+    sin_a = math.sin(rad)
+    half = (kernel_size - 1) / 2.0
+    weights: dict[tuple[int, int], float] = {}
+    n_samples = max(kernel_size * 4, 8)
+    for i in range(n_samples):
+        t = -half + (kernel_size - 1) * (i / (n_samples - 1))
+        fx = t * cos_a
+        fy = t * sin_a
+        x0 = math.floor(fx)
+        y0 = math.floor(fy)
+        wx = fx - x0
+        wy = fy - y0
+        for dy, wy_t in ((y0, 1.0 - wy), (y0 + 1, wy)):
+            for dx, wx_t in ((x0, 1.0 - wx), (x0 + 1, wx)):
+                w = wx_t * wy_t
+                if w > 0.0:
+                    weights[(dy, dx)] = weights.get((dy, dx), 0.0) + w
+    total = sum(weights.values())
+    return [(dy, dx, w / total) for (dy, dx), w in sorted(weights.items())]
+
+
+def apply_motion_blur(
+    image: ImageArray,
+    kernel_size: int,
+    angle_deg: float = 0.0,
+) -> ImageArray:
+    """Apply directional linear motion blur of length ``kernel_size`` along ``angle_deg``.
+
+    Acts as an exact identity copy when ``kernel_size <= 1``.
+    """
+    arr = as_uint8_image(image)
+    if not isinstance(kernel_size, int) or isinstance(kernel_size, bool):
+        raise ValueError(f"kernel_size must be an integer, got {kernel_size!r}.")
+    if kernel_size < 0:
+        raise ValueError(f"kernel_size must be >= 0, got {kernel_size}.")
+    if not math.isfinite(float(angle_deg)):
+        raise ValueError(f"angle_deg must be finite, got {angle_deg!r}.")
+    if kernel_size <= 1:
+        return arr.copy()
+
+    taps = _motion_blur_taps(kernel_size, angle_deg)
+    height, width = int(arr.shape[0]), int(arr.shape[1])
+
+    if np is not None and isinstance(arr, np.ndarray):
+        src_f = arr.astype(np.float64)
+        acc = np.zeros_like(src_f)
+        ys = np.arange(height, dtype=np.int64)
+        xs = np.arange(width, dtype=np.int64)
+        for dy, dx, weight in taps:
+            sy = np.clip(ys + dy, 0, height - 1)
+            sx = np.clip(xs + dx, 0, width - 1)
+            if arr.ndim == 2:
+                acc += weight * src_f[sy[:, None], sx[None, :]]
+            else:
+                acc += weight * src_f[sy[:, None], sx[None, :], :]
+        return np.clip(np.rint(acc), 0, 255).astype(np.uint8)
+
+    buf, shape = _image_to_buffer(arr)
+    channels = 1 if len(shape) == 2 else 3
+    out_buf = bytearray(len(buf))
+    for y in range(height):
+        for x in range(width):
+            dst = (y * width + x) * channels
+            for ch in range(channels):
+                acc_val = 0.0
+                for dy, dx, weight in taps:
+                    sy = min(max(y + dy, 0), height - 1)
+                    sx = min(max(x + dx, 0), width - 1)
+                    acc_val += weight * buf[(sy * width + sx) * channels + ch]
+                out_buf[dst + ch] = _clamp_u8(acc_val)
+    return _image_from_buffer(out_buf, shape)
+
+
+def apply_perturbation(image: ImageArray, config: PerturbationConfig) -> ImageArray:
+    """Apply a PerturbationConfig specification to a uint8 image."""
+    ptype = config.perturbation_type
+    params = config.params
+    if ptype == "none":
+        return as_uint8_image(image).copy()
+    if ptype == "rotation":
+        angle = float(params.get("angle_deg", config.severity))
+        return apply_rotation(image, angle_deg=angle, border_value=params.get("border_value"))
+    if ptype == "noise":
+        level = float(params.get("level", config.severity))
+        mode = str(params.get("mode", "gaussian"))
+        return apply_noise(image, level=level, mode=mode, seed=config.seed)
+    if ptype == "illumination":
+        return apply_illumination(
+            image,
+            alpha=float(params.get("alpha", 1.0)),
+            beta=float(params.get("beta", 0.0)),
+            gradient=float(params.get("gradient", 0.0)),
+            gradient_angle_deg=float(params.get("gradient_angle_deg", 0.0)),
+        )
+    if ptype == "partial_occlusion":
+        fraction = float(params.get("fraction", config.severity))
+        return apply_partial_occlusion(
+            image,
+            fraction=fraction,
+            seed=config.seed,
+            fill_value=params.get("fill_value", 0),
+        )
+    if ptype == "motion_blur":
+        ksize = int(params.get("kernel_size", config.severity))
+        angle = float(params.get("angle_deg", 0.0))
+        return apply_motion_blur(image, kernel_size=ksize, angle_deg=angle)
+    raise ValueError(
+        f"Unsupported perturbation_type {ptype!r}; expected 'none' or one of {PERTURBATION_TYPES}."
+    )
+
+
+def build_perturbation_sweep(
+    samples: Sequence[DatasetSample],
+    perturbation: str,
+    levels: Sequence[float | int] | None = None,
+    seed: int = DEFAULT_SEED,
+    **kwargs: Any,
+) -> dict[float | int, list[DatasetSample]]:
+    """Generate a deterministic severity sweep matching ``metrics.evaluate_robustness_curve``.
+
+    Returns a mapping ``{severity_level: [perturbed DatasetSample, ...]}`` so all
+    algorithms (M1-M4) evaluate on identical perturbed samples per severity level.
+    """
+    if not samples:
+        raise ValueError("samples must not be empty.")
+    if perturbation not in PERTURBATION_TYPES:
+        raise ValueError(
+            f"Unsupported perturbation {perturbation!r}; expected one of {PERTURBATION_TYPES}."
+        )
+    sweep_levels = list(DEFAULT_PERTURBATION_LEVELS[perturbation] if levels is None else levels)
+    if not sweep_levels:
+        raise ValueError("levels must not be empty.")
+
+    sweep: dict[float | int, list[DatasetSample]] = {}
+    for lvl_idx, level in enumerate(sweep_levels):
+        perturbed_samples: list[DatasetSample] = []
+        for sample_idx, sample in enumerate(samples):
+            item_seed = int(seed) + lvl_idx * 100_003 + sample_idx
+            if perturbation == "rotation":
+                cfg = PerturbationConfig(
+                    perturbation_type="rotation",
+                    severity=float(level),
+                    params={
+                        "angle_deg": float(level),
+                        "border_value": kwargs.get("border_value"),
+                    },
+                    seed=item_seed,
+                )
+            elif perturbation == "noise":
+                cfg = PerturbationConfig(
+                    perturbation_type="noise",
+                    severity=float(level),
+                    params={
+                        "level": float(level),
+                        "mode": str(kwargs.get("mode", "gaussian")),
+                    },
+                    seed=item_seed,
+                )
+            elif perturbation == "illumination":
+                sev = float(level)
+                if sev < 0.0:
+                    raise ValueError(f"illumination severity must be >= 0, got {level!r}.")
+                alpha = 1.0 if sev == 0.0 else max(0.1, 1.0 - 0.5 * sev)
+                beta = 0.0 if sev == 0.0 else float(kwargs.get("beta_scale", -40.0)) * sev
+                gradient = 0.0 if sev == 0.0 else float(kwargs.get("gradient_scale", 0.4)) * sev
+                cfg = PerturbationConfig(
+                    perturbation_type="illumination",
+                    severity=sev,
+                    params={
+                        "alpha": alpha,
+                        "beta": beta,
+                        "gradient": gradient,
+                        "gradient_angle_deg": float(kwargs.get("gradient_angle_deg", 0.0)),
+                    },
+                    seed=item_seed,
+                )
+            elif perturbation == "partial_occlusion":
+                cfg = PerturbationConfig(
+                    perturbation_type="partial_occlusion",
+                    severity=float(level),
+                    params={
+                        "fraction": float(level),
+                        "fill_value": kwargs.get("fill_value", 0),
+                    },
+                    seed=item_seed,
+                )
+            else:  # motion_blur
+                cfg = PerturbationConfig(
+                    perturbation_type="motion_blur",
+                    severity=int(level),
+                    params={
+                        "kernel_size": int(level),
+                        "angle_deg": float(kwargs.get("angle_deg", 0.0)),
+                    },
+                    seed=item_seed,
+                )
+
+            perturbed_img = apply_perturbation(sample.image, cfg)
+            perturbed_samples.append(
+                DatasetSample(
+                    sample_id=sample.sample_id,
+                    image=perturbed_img,
+                    label=sample.label,
+                    class_name=sample.class_name,
+                    dataset_name=sample.dataset_name,
+                    resolution=sample.resolution,
+                    perturbation=cfg,
+                    source_path=sample.source_path,
+                    metadata=dict(sample.metadata),
+                )
+            )
+        sweep[level] = perturbed_samples
+    return sweep
+
+
+def build_resolution_sweep(
+    resolutions: Sequence[tuple[int, int]] = DEFAULT_RESOLUTIONS,
+    samples: Sequence[DatasetSample] | None = None,
+    samples_per_class: int = 10,
+    classes: Sequence[str] = GEOMETRIC_SHAPE_CLASSES,
+    grayscale: bool = False,
+    seed: int = DEFAULT_SEED,
+) -> dict[tuple[int, int], list[DatasetSample]]:
+    """Build matched sample sets across ``(height, width)`` resolutions for scalability curves.
+
+    If ``samples`` is provided, each sample is resized cleanly to every requested resolution.
+    Otherwise, crisp synthetic shapes are generated natively at each resolution using ``seed``.
+    """
+    res_list = [validate_resolution(res) for res in resolutions]
+    if not res_list:
+        raise ValueError("resolutions must not be empty.")
+
+    sweep: dict[tuple[int, int], list[DatasetSample]] = {}
+    if samples is not None:
+        if not samples:
+            raise ValueError("samples must not be empty when explicitly provided.")
+        for res in res_list:
+            sweep[res] = [
+                DatasetSample(
+                    sample_id=s.sample_id,
+                    image=resize_image(s.image, res),
+                    label=s.label,
+                    class_name=s.class_name,
+                    dataset_name=s.dataset_name,
+                    resolution=res,
+                    perturbation=s.perturbation,
+                    source_path=s.source_path,
+                    metadata=dict(s.metadata),
+                )
+                for s in samples
+            ]
+        return sweep
+
+    for res in res_list:
+        sweep[res] = generate_synthetic_dataset(
+            samples_per_class=samples_per_class,
+            classes=classes,
+            resolution=res,
+            grayscale=grayscale,
+            seed=seed,
+        )
+    return sweep
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Create the CLI argument parser for dataset verification and manifest export."""
+    parser = argparse.ArgumentParser(
+        description=(
+            "Generate deterministic Phase 1 synthetic benchmark splits or verify local "
+            "Mendeley / MPEG-7 dataset folders."
+        )
+    )
+    parser.add_argument(
+        "--dataset",
+        choices=("synthetic", "mendeley", "mpeg7"),
+        default="synthetic",
+        help="Dataset to generate or inspect (default: synthetic).",
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="Override local directory for mendeley or mpeg7 datasets.",
+    )
+    parser.add_argument(
+        "--samples-per-class",
+        type=int,
+        default=20,
+        help="Samples per class for synthetic generation (default: 20).",
+    )
+    parser.add_argument(
+        "--height",
+        type=int,
+        default=128,
+        help="Target image height (default: 128).",
+    )
+    parser.add_argument(
+        "--width",
+        type=int,
+        default=128,
+        help="Target image width (default: 128).",
+    )
+    parser.add_argument("--grayscale", action="store_true", help="Use grayscale (H, W) images.")
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED, help="Deterministic RNG seed.")
+    parser.add_argument("--train-ratio", type=float, default=0.70, help="Train split ratio.")
+    parser.add_argument("--val-ratio", type=float, default=0.15, help="Validation split ratio.")
+    parser.add_argument("--test-ratio", type=float, default=0.15, help="Test split ratio.")
+    parser.add_argument(
+        "--save-manifest",
+        type=Path,
+        default=None,
+        help="Optional output path to save a JSON split manifest.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint to generate synthetic splits or verify local dataset directories."""
+    args = build_arg_parser().parse_args(argv)
+    resolution = (args.height, args.width)
+
+    if args.dataset == "synthetic":
+        samples = generate_synthetic_dataset(
+            samples_per_class=args.samples_per_class,
+            resolution=resolution,
+            grayscale=args.grayscale,
+            seed=args.seed,
+        )
+        split = stratified_split(
+            samples,
+            train_ratio=args.train_ratio,
+            val_ratio=args.val_ratio,
+            test_ratio=args.test_ratio,
+            seed=args.seed,
+            dataset_name="synthetic",
+        )
+    elif args.dataset == "mendeley":
+        data_dir = args.data_dir if args.data_dir is not None else DEFAULT_MENDELEY_DIR
+        split = load_mendeley_shapes(
+            data_dir=data_dir,
+            resolution=resolution,
+            grayscale=args.grayscale,
+            split=True,
+            train_ratio=args.train_ratio,
+            val_ratio=args.val_ratio,
+            test_ratio=args.test_ratio,
+            seed=args.seed,
+        )
+    else:
+        data_dir = args.data_dir if args.data_dir is not None else DEFAULT_MPEG7_DIR
+        split = load_mpeg7_shapes(
+            data_dir=data_dir,
+            resolution=resolution,
+            grayscale=True,
+            split=True,
+            train_ratio=args.train_ratio,
+            val_ratio=args.val_ratio,
+            test_ratio=args.test_ratio,
+            seed=args.seed,
+        )
+
+    manifest_path: str | None = None
+    if args.save_manifest is not None:
+        saved = save_split_manifest(split, output_path=args.save_manifest)
+        manifest_path = str(saved)
+
+    summary = {
+        "dataset_name": split.dataset_name,
+        "seed": split.seed,
+        "num_classes": len(split.class_names),
+        "class_names": list(split.class_names),
+        "resolution": list(resolution),
+        "split_sizes": split.split_sizes,
+        "manifest_path": manifest_path,
+    }
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
