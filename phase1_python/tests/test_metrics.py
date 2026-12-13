@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import math
+import random
 import sys
 import tracemalloc
 from pathlib import Path
@@ -434,3 +435,213 @@ def test_build_evaluation_report_and_json_roundtrip() -> None:
     assert "macro_f1" in decoded["classification_cis"]
     assert decoded["memory"]["is_embedded_memory"] is False
     assert "rotation" in decoded["robustness_curves"]
+
+
+def test_measure_memory_peak_isolation_when_tracemalloc_active() -> None:
+    assert tracemalloc.is_tracing() is False
+    tracemalloc.start()
+    try:
+        prior = bytearray(2 * 1024 * 1024)
+        del prior
+
+        _, mem_noop = metrics.measure_memory(lambda: 42)
+        assert tracemalloc.is_tracing() is True
+        assert mem_noop.peak_bytes < 64 * 1024
+
+        def alloc_128k() -> int:
+            buf = bytearray(128 * 1024)
+            return len(buf)
+
+        res, mem_alloc = metrics.measure_memory(alloc_128k)
+        assert res == 128 * 1024
+        assert tracemalloc.is_tracing() is True
+        assert 128 * 1024 <= mem_alloc.peak_bytes < 512 * 1024
+    finally:
+        tracemalloc.stop()
+
+
+def test_measure_latency_ci_sample_size_independent_of_repeats() -> None:
+    samples = [1, 2, 3, 4]
+    _, lat_norm = metrics.measure_latency(
+        lambda x: x + 1,
+        samples,
+        warmup=1,
+        repeats=5,
+        ci_method="normal",
+    )
+    assert lat_norm.n_images == 4
+    assert lat_norm.repeats == 5
+    assert lat_norm.ci_ms_per_image.n_samples == 4
+
+    _, lat_boot = metrics.measure_latency(
+        lambda x: x + 1,
+        samples,
+        warmup=0,
+        repeats=5,
+        ci_method="bootstrap",
+        n_resamples=80,
+        seed=7,
+    )
+    assert lat_boot.ci_ms_per_image.n_samples == 4
+
+
+def test_robustness_curve_normal_ci_single_and_multitrial_bounds() -> None:
+    # Single-trial ci_method="normal" must use Wilson for proportions & clamped normal for F1
+    single = metrics.evaluate_robustness_curve(
+        perturbation="noise",
+        level_predictions={
+            0.0: ([0, 1, 0, 1, 0, 1], [0, 1, 0, 1, 0, 1]),
+            0.5: ([0, 1, 0, 1, 0, 1], [0, 0, 0, -1, 1, 1]),
+            1.0: ([0, 1, 0, 1], [-1, -1, -1, -1]),
+        },
+        labels=[0, 1],
+        reject_label=-1,
+        ci_method="normal",
+        n_resamples=80,
+        seed=11,
+    )
+    for pt in single.points:
+        assert pt.accuracy.method == "wilson"
+        assert pt.accepted_accuracy.method == "wilson"
+        assert pt.rejection_rate.method == "wilson"
+        assert pt.macro_f1.method == "normal"
+        for ci in (pt.accuracy, pt.accepted_accuracy, pt.macro_f1, pt.rejection_rate):
+            assert 0.0 <= ci.lower <= ci.estimate <= ci.upper <= 1.0
+
+    # Multi-trial ci_method="normal" clamps to [0, 1] and uses finite-sample Student's t
+    multi_small = metrics.evaluate_robustness_curve(
+        perturbation="noise",
+        level_predictions={0.0: [([0, 1], [0, 1]), ([0, 1], [0, 0])]},
+        labels=[0, 1],
+        ci_method="normal",
+    )
+    ci_small = multi_small.points[0].accuracy
+    assert ci_small.method == "normal"
+    assert 0.0 <= ci_small.lower <= ci_small.estimate <= ci_small.upper <= 1.0
+
+    # 5-trial exact Student's t check (df=4, t_{4, 0.975} ~ 2.776445 > z=1.96)
+    trial_accs = [0.80, 0.84, 0.82, 0.86, 0.83]
+    bounded_ci = metrics._bounded_t_confidence_interval(trial_accs, confidence=0.95)
+    z_ci = metrics.normal_confidence_interval(trial_accs, confidence=0.95)
+    assert bounded_ci.upper - bounded_ci.lower > z_ci.upper - z_ci.lower
+    assert bounded_ci.upper - bounded_ci.estimate == pytest.approx(
+        2.7764451051977987 * bounded_ci.std_error, rel=1e-6
+    )
+    assert 0.0 <= bounded_ci.lower <= bounded_ci.estimate <= bounded_ci.upper <= 1.0
+
+
+def test_selective_metrics_class_complete_rejection_and_conditioned_bootstrap() -> None:
+    # Class 2 is 100% rejected; all accepted samples (classes 0 & 1) are 100% accurate
+    rep = metrics.compute_classification_metrics(
+        y_true=[0, 0, 1, 1, 2, 2],
+        y_pred=[0, 0, 1, 1, -1, -1],
+        labels=[0, 1, 2],
+        reject_label=-1,
+    )
+    assert rep.accepted_accuracy == pytest.approx(1.0)
+    assert rep.accepted_macro_precision == pytest.approx(1.0)
+    assert rep.accepted_macro_recall == pytest.approx(1.0)
+    assert rep.accepted_macro_f1 == pytest.approx(1.0)
+    assert rep.macro_f1 == pytest.approx(2.0 / 3.0)
+
+    # High rejection (75%) with 100% accurate accepted sample: conditioned bootstrap stays 1.0
+    rob = metrics.evaluate_robustness_curve(
+        perturbation="occlusion",
+        level_predictions={
+            0.5: ([0, 0, 1, 1], [0, -1, -1, -1]),
+            1.0: ([0, 0, 1, 1], [-1, -1, -1, -1]),
+        },
+        labels=[0, 1],
+        reject_label=-1,
+        ci_method="bootstrap",
+        n_resamples=300,
+        seed=42,
+    )
+    high_rej = rob.points[0].accepted_accuracy
+    assert high_rej.estimate == pytest.approx(1.0)
+    assert high_rej.lower == pytest.approx(1.0)
+    assert high_rej.upper == pytest.approx(1.0)
+
+    full_rej = rob.points[1].accepted_accuracy
+    assert full_rej.estimate == pytest.approx(0.0)
+    assert full_rej.lower == pytest.approx(0.0)
+    assert full_rej.upper == pytest.approx(0.0)
+
+
+def test_non_finite_guards_duplicate_levels_batches_and_global_rng() -> None:
+    # Non-finite values in _log_log_slope return None (never NaN)
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        pts = [
+            metrics.ResolutionPoint(64, 64, 4096, 0.9, 0.9, 0.0, bad_val, ops_per_image=bad_val),
+            metrics.ResolutionPoint(128, 128, 16384, 0.9, 0.9, 0.0, 2.0, ops_per_image=400.0),
+        ]
+        scal = metrics.evaluate_resolution_scalability(pts)
+        assert scal.latency_scaling_exponent is None
+        assert scal.ops_scaling_exponent is None
+
+    # Non-finite numeric severity levels rejected
+    assert metrics._is_numeric_level(float("nan")) is False
+    assert metrics._is_numeric_level(float("inf")) is False
+    with pytest.raises(ValueError, match="finite"):
+        metrics.evaluate_robustness_curve(
+            "noise", {float("nan"): ([0, 1], [0, 1]), 1.0: ([0, 1], [0, 0])}
+        )
+
+    # Extreme confidence near 1.0 raises ValueError instead of StatisticsError
+    with pytest.raises(ValueError, match="confidence"):
+        metrics.normal_confidence_interval([1.0, 2.0], confidence=1.0 - 1e-16)
+
+    # Duplicate severity levels rejected (including int 0 vs float 0.0)
+    with pytest.raises(ValueError, match="Duplicate perturbation level"):
+        metrics.evaluate_robustness_curve(
+            "noise",
+            [(0, [0, 1], [0, 1]), (0.0, [0, 1], [0, 0])],
+            labels=[0, 1],
+            n_resamples=20,
+        )
+
+    # 3D/4D image batch array-likes unpack to per-image slices rather than nested lists
+    class _Fake3DBatch:
+        ndim = 3
+
+        def __init__(self, n: int) -> None:
+            self._items = [_FakeArray([i, i + 1]) for i in range(n)]
+
+        def __iter__(self) -> Any:
+            return iter(self._items)
+
+        def tolist(self) -> list[Any]:
+            raise AssertionError("3D batch should not be converted via .tolist()")
+
+    batch_outs, _ = metrics.measure_latency(
+        lambda img: isinstance(img, _FakeArray), _Fake3DBatch(3), warmup=1, repeats=1
+    )
+    assert batch_outs == [True, True, True]
+
+    try:
+        import numpy as np
+    except ImportError:
+        np = None
+    if np is not None:
+        arr_batch = np.zeros((3, 8, 8), dtype=np.uint8)
+        shapes, _ = metrics.measure_latency(
+            lambda img: tuple(img.shape), arr_batch, warmup=1, repeats=1
+        )
+        assert shapes == [(8, 8), (8, 8), (8, 8)]
+
+    # Global random state must not be mutated by bootstrap CIs
+    random.seed(24680)
+    state_before = random.getstate()
+    _ = metrics.bootstrap_confidence_interval([0.5, 0.7, 0.9], n_resamples=50, seed=99)
+    _ = metrics.bootstrap_metric_ci(
+        [0, 1, 0, 1], [0, 1, 1, 1], lambda yt, yp: 0.5, n_resamples=50, seed=99
+    )
+    _ = metrics.evaluate_robustness_curve(
+        "noise",
+        {0.0: ([0, 1, 0, 1], [0, 1, 0, 1]), 0.2: ([0, 1, 0, 1], [0, -1, 0, 1])},
+        labels=[0, 1],
+        reject_label=-1,
+        n_resamples=50,
+        seed=99,
+    )
+    assert random.getstate() == state_before
