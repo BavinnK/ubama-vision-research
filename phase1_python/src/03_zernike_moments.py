@@ -543,6 +543,7 @@ def compute_zernike_moments(
 
         disk_vals = [eval_masses[y][x] for y, x in basis_lut.disk_coords]
         n_disk = len(disk_vals)
+        n_active = sum(1 for v in disk_vals if v != 0.0)
         moments: dict[tuple[int, int], complex] = {}
         mags: list[float] = []
 
@@ -564,8 +565,9 @@ def compute_zernike_moments(
 
         if op_counter is not None:
             n_orders = len(orders)
-            op_counter.add_memory_reads(n_disk * (1 + 2 * n_orders))
-            op_counter.add_flops(n_orders * (4 * n_disk + 6))
+            op_counter.add_memory_reads(n_disk + n_active * 2 * n_orders)
+            op_counter.add_comparisons(n_disk)
+            op_counter.add_flops(n_orders * (4 * n_active + 6))
 
         is_empty = sum(disk_vals) <= log_eps
         return ZernikeMomentsResult(
