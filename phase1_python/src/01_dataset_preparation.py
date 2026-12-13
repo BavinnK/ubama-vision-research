@@ -10,15 +10,28 @@ from __future__ import annotations
 import json
 import math
 import random
+import re
+import struct
+import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, overload
 
 try:
     import numpy as np
 except ImportError:  # pragma: no cover - stdlib fallback for minimal CI environments
     np = None  # type: ignore[assignment]
+
+try:
+    import cv2
+except ImportError:  # pragma: no cover - optional dependency
+    cv2 = None  # type: ignore[assignment]
+
+try:
+    from PIL import Image as PILImage
+except ImportError:  # pragma: no cover - optional dependency
+    PILImage = None  # type: ignore[assignment]
 
 PHASE1_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATA_DIR = PHASE1_ROOT / "data"
@@ -650,3 +663,642 @@ def apply_split_manifest(
         test=rebuilt["test"],
         ratios=(float(ratios_raw[0]), float(ratios_raw[1]), float(ratios_raw[2])),
     )
+
+
+def _paeth_predictor(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _write_png_stdlib(image: ImageArray, path: Path) -> None:
+    buf, shape = _image_to_buffer(image)
+    height, width = shape[0], shape[1]
+    channels = 1 if len(shape) == 2 else 3
+    color_type = 0 if channels == 1 else 2
+    stride = width * channels
+    raw = bytearray()
+    for row in range(height):
+        raw.append(0)  # Filter type 0 (None)
+        start = row * stride
+        raw.extend(buf[start : start + stride])
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, color_type, 0, 0, 0)
+    compressed = zlib.compress(bytes(raw), level=6)
+    payload = (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", compressed)
+        + _png_chunk(b"IEND", b"")
+    )
+    path.write_bytes(payload)
+
+
+def _read_png_stdlib(raw_bytes: bytes) -> ImageArray:
+    if not raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("Invalid PNG file signature.")
+
+    pos = 8
+    width = 0
+    height = 0
+    bit_depth = 0
+    color_type = -1
+    idat_parts: list[bytes] = []
+
+    while pos + 8 <= len(raw_bytes):
+        length = struct.unpack(">I", raw_bytes[pos : pos + 4])[0]
+        chunk_type = raw_bytes[pos + 4 : pos + 8]
+        chunk_data = raw_bytes[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if chunk_type == b"IHDR":
+            width, height, bit_depth, color_type, comp, flt, interlace = struct.unpack(
+                ">IIBBBBB", chunk_data
+            )
+            if bit_depth != 8 or comp != 0 or flt != 0 or interlace != 0:
+                raise RuntimeError(
+                    "Stdlib PNG reader supports non-interlaced 8-bit PNGs only; "
+                    "install pillow or opencv-python for extended PNG formats."
+                )
+        elif chunk_type == b"IDAT":
+            idat_parts.append(chunk_data)
+        elif chunk_type == b"IEND":
+            break
+
+    channels_map = {0: 1, 2: 3, 4: 2, 6: 4}
+    if color_type not in channels_map or width <= 0 or height <= 0:
+        raise RuntimeError(
+            f"Unsupported PNG color type {color_type} in stdlib reader; "
+            "install pillow or opencv-python."
+        )
+
+    bpp = channels_map[color_type]
+    stride = width * bpp
+    decompressed = zlib.decompress(b"".join(idat_parts))
+    expected_len = height * (stride + 1)
+    if len(decompressed) < expected_len:
+        raise ValueError("Corrupted PNG image data.")
+
+    unfiltered = bytearray(height * stride)
+    prev_row = bytearray(stride)
+    for r in range(height):
+        src_base = r * (stride + 1)
+        flt_type = decompressed[src_base]
+        row_out = bytearray(stride)
+        for i in range(stride):
+            raw_val = decompressed[src_base + 1 + i]
+            left = row_out[i - bpp] if i >= bpp else 0
+            up = prev_row[i]
+            up_left = prev_row[i - bpp] if i >= bpp else 0
+            if flt_type == 0:
+                val = raw_val
+            elif flt_type == 1:
+                val = (raw_val + left) & 0xFF
+            elif flt_type == 2:
+                val = (raw_val + up) & 0xFF
+            elif flt_type == 3:
+                val = (raw_val + ((left + up) >> 1)) & 0xFF
+            elif flt_type == 4:
+                val = (raw_val + _paeth_predictor(left, up, up_left)) & 0xFF
+            else:
+                raise ValueError(f"Unsupported PNG scanline filter type: {flt_type}.")
+            row_out[i] = val
+        unfiltered[r * stride : (r + 1) * stride] = row_out
+        prev_row = row_out
+
+    if color_type == 0:
+        return _image_from_buffer(unfiltered, (height, width))
+    if color_type == 2:
+        return _image_from_buffer(unfiltered, (height, width, 3))
+    if color_type == 4:
+        gray = bytearray(unfiltered[0::2])
+        return _image_from_buffer(gray, (height, width))
+
+    rgb = bytearray(height * width * 3)
+    dst = 0
+    for src in range(0, len(unfiltered), 4):
+        rgb[dst] = unfiltered[src]
+        rgb[dst + 1] = unfiltered[src + 1]
+        rgb[dst + 2] = unfiltered[src + 2]
+        dst += 3
+    return _image_from_buffer(rgb, (height, width, 3))
+
+
+def _read_pnm_stdlib(raw_bytes: bytes) -> ImageArray:
+    tokens: list[bytes] = []
+    pos = 0
+    n = len(raw_bytes)
+    while len(tokens) < 4 and pos < n:
+        ch = raw_bytes[pos : pos + 1]
+        if ch in b" \t\r\n":
+            pos += 1
+            continue
+        if ch == b"#":
+            nl = raw_bytes.find(b"\n", pos)
+            pos = n if nl == -1 else nl + 1
+            continue
+        start = pos
+        while pos < n and raw_bytes[pos : pos + 1] not in b" \t\r\n#":
+            pos += 1
+        tokens.append(raw_bytes[start:pos])
+
+    if len(tokens) < 4:
+        raise ValueError("Invalid PGM/PPM header.")
+    magic = tokens[0]
+    width = int(tokens[1])
+    height = int(tokens[2])
+    maxval = int(tokens[3])
+    if maxval <= 0 or maxval > 255:
+        raise ValueError(f"Unsupported PNM maxval {maxval}; expected 1..255.")
+    if pos < n and raw_bytes[pos : pos + 1] in b" \t\r\n":
+        pos += 1
+    body = raw_bytes[pos:]
+    if magic == b"P5":
+        return _image_from_buffer(body[: height * width], (height, width))
+    if magic == b"P6":
+        return _image_from_buffer(body[: height * width * 3], (height, width, 3))
+    raise ValueError(f"Unsupported PNM format {magic!r}; expected P5 or P6.")
+
+
+def to_grayscale(image: ImageArray) -> ImageArray:
+    """Convert an RGB or grayscale uint8 image to 2D grayscale ``(H, W)``."""
+    arr = as_uint8_image(image)
+    if len(arr.shape) == 2:
+        return arr.copy()
+    if np is not None and isinstance(arr, np.ndarray):
+        lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
+        return np.clip(np.rint(lum), 0, 255).astype(np.uint8)
+    buf, shape = _image_to_buffer(arr)
+    height, width = shape[0], shape[1]
+    out = bytearray(height * width)
+    for idx in range(height * width):
+        base = idx * 3
+        out[idx] = _clamp_u8(0.299 * buf[base] + 0.587 * buf[base + 1] + 0.114 * buf[base + 2])
+    return _image_from_buffer(out, (height, width))
+
+
+def to_rgb(image: ImageArray) -> ImageArray:
+    """Convert a grayscale or RGB uint8 image to 3-channel RGB ``(H, W, 3)``."""
+    arr = as_uint8_image(image)
+    if len(arr.shape) == 3:
+        return arr.copy()
+    if np is not None and isinstance(arr, np.ndarray):
+        return np.repeat(arr[:, :, np.newaxis], 3, axis=2)
+    buf, shape = _image_to_buffer(arr)
+    height, width = shape[0], shape[1]
+    out = bytearray(height * width * 3)
+    dst = 0
+    for val in buf:
+        out[dst] = val
+        out[dst + 1] = val
+        out[dst + 2] = val
+        dst += 3
+    return _image_from_buffer(out, (height, width, 3))
+
+
+def load_image(path: Path | str, grayscale: bool = False) -> ImageArray:
+    """Load an image file into a uint8 grayscale ``(H, W)`` or RGB ``(H, W, 3)`` array."""
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise FileNotFoundError(f"Image file not found: {file_path}")
+
+    suffix = file_path.suffix.lower()
+    if suffix == ".gif" and PILImage is not None:
+        with PILImage.open(file_path) as pil_img:
+            converted = pil_img.convert("L" if grayscale else "RGB")
+            return as_uint8_image(np.asarray(converted) if np is not None else converted)
+
+    if cv2 is not None and np is not None:
+        flag = cv2.IMREAD_GRAYSCALE if grayscale else cv2.IMREAD_COLOR
+        img = cv2.imread(str(file_path), flag)
+        if img is not None:
+            if not grayscale and img.ndim == 3:
+                img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+            return as_uint8_image(img)
+
+    if PILImage is not None:
+        with PILImage.open(file_path) as pil_img:
+            converted = pil_img.convert("L" if grayscale else "RGB")
+            if np is not None:
+                return as_uint8_image(np.asarray(converted, dtype=np.uint8))
+            width, height = converted.size
+            shape = (height, width) if grayscale else (height, width, 3)
+            return _image_from_buffer(converted.tobytes(), shape)
+
+    raw_bytes = file_path.read_bytes()
+    if suffix == ".png" or raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        img = _read_png_stdlib(raw_bytes)
+    elif suffix in {".pgm", ".ppm"} or raw_bytes[:2] in {b"P5", b"P6"}:
+        img = _read_pnm_stdlib(raw_bytes)
+    else:
+        raise RuntimeError(
+            f"Cannot decode image format {suffix!r} without opencv-python or pillow installed: "
+            f"{file_path}"
+        )
+    return to_grayscale(img) if grayscale else to_rgb(img)
+
+
+def save_image(image: ImageArray, path: Path | str) -> Path:
+    """Save a uint8 grayscale or RGB image to disk (PNG supported in pure stdlib)."""
+    file_path = Path(path)
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    arr = as_uint8_image(image)
+    suffix = file_path.suffix.lower()
+
+    if cv2 is not None and np is not None and isinstance(arr, np.ndarray) and suffix != ".gif":
+        to_write = cv2.cvtColor(arr, cv2.COLOR_RGB2BGR) if arr.ndim == 3 else arr
+        if cv2.imwrite(str(file_path), to_write):
+            return file_path
+
+    if PILImage is not None:
+        if np is not None and isinstance(arr, np.ndarray):
+            PILImage.fromarray(arr).save(file_path)
+            return file_path
+        buf, shape = _image_to_buffer(arr)
+        mode = "L" if len(shape) == 2 else "RGB"
+        PILImage.frombytes(mode, (shape[1], shape[0]), buf).save(file_path)
+        return file_path
+
+    if suffix == ".png":
+        _write_png_stdlib(arr, file_path)
+        return file_path
+    if suffix in {".pgm", ".ppm"}:
+        buf, shape = _image_to_buffer(arr)
+        if suffix == ".pgm":
+            gray_buf, gray_shape = _image_to_buffer(to_grayscale(arr))
+            header = f"P5\n{gray_shape[1]} {gray_shape[0]}\n255\n".encode("ascii")
+            file_path.write_bytes(header + gray_buf)
+            return file_path
+        rgb_buf, rgb_shape = _image_to_buffer(to_rgb(arr))
+        header = f"P6\n{rgb_shape[1]} {rgb_shape[0]}\n255\n".encode("ascii")
+        file_path.write_bytes(header + rgb_buf)
+        return file_path
+
+    raise RuntimeError(
+        f"Saving {suffix!r} requires opencv-python or pillow; pure-stdlib supports .png/.pgm/.ppm."
+    )
+
+
+def resize_image(image: ImageArray, resolution: tuple[int, int]) -> ImageArray:
+    """Resize a uint8 grayscale or RGB image to exact ``(height, width)``."""
+    target_h, target_w = validate_resolution(resolution)
+    arr = as_uint8_image(image)
+    src_h, src_w = int(arr.shape[0]), int(arr.shape[1])
+    if (src_h, src_w) == (target_h, target_w):
+        return arr.copy()
+
+    if cv2 is not None and np is not None and isinstance(arr, np.ndarray):
+        interp = cv2.INTER_AREA if (target_h < src_h or target_w < src_w) else cv2.INTER_LINEAR
+        resized = cv2.resize(arr, (target_w, target_h), interpolation=interp)
+        return as_uint8_image(resized)
+
+    if np is not None and isinstance(arr, np.ndarray):
+        ys = (np.arange(target_h, dtype=np.float64) + 0.5) * (src_h / target_h) - 0.5
+        xs = (np.arange(target_w, dtype=np.float64) + 0.5) * (src_w / target_w) - 0.5
+        ys = np.clip(ys, 0.0, src_h - 1.0)
+        xs = np.clip(xs, 0.0, src_w - 1.0)
+        y0 = np.floor(ys).astype(np.int64)
+        x0 = np.floor(xs).astype(np.int64)
+        y1 = np.minimum(y0 + 1, src_h - 1)
+        x1 = np.minimum(x0 + 1, src_w - 1)
+        wy = (ys - y0)[:, np.newaxis]
+        wx = (xs - x0)[np.newaxis, :]
+        src_f = arr.astype(np.float64)
+        if arr.ndim == 2:
+            top = (
+                src_f[y0[:, None], x0[None, :]] * (1.0 - wx)
+                + src_f[y0[:, None], x1[None, :]] * wx
+            )
+            bot = (
+                src_f[y1[:, None], x0[None, :]] * (1.0 - wx)
+                + src_f[y1[:, None], x1[None, :]] * wx
+            )
+            out = top * (1.0 - wy) + bot * wy
+        else:
+            wy3 = wy[:, :, np.newaxis]
+            wx3 = wx[:, :, np.newaxis]
+            top = (
+                src_f[y0[:, None], x0[None, :], :] * (1.0 - wx3)
+                + src_f[y0[:, None], x1[None, :], :] * wx3
+            )
+            bot = (
+                src_f[y1[:, None], x0[None, :], :] * (1.0 - wx3)
+                + src_f[y1[:, None], x1[None, :], :] * wx3
+            )
+            out = top * (1.0 - wy3) + bot * wy3
+        return np.clip(np.rint(out), 0, 255).astype(np.uint8)
+
+    buf, shape = _image_to_buffer(arr)
+    channels = 1 if len(shape) == 2 else 3
+    out_buf = bytearray(target_h * target_w * channels)
+    scale_y = src_h / target_h
+    scale_x = src_w / target_w
+    dst = 0
+    for ty in range(target_h):
+        sy = min(max((ty + 0.5) * scale_y - 0.5, 0.0), src_h - 1.0)
+        y0 = int(math.floor(sy))
+        y1 = min(y0 + 1, src_h - 1)
+        wy = sy - y0
+        for tx in range(target_w):
+            sx = min(max((tx + 0.5) * scale_x - 0.5, 0.0), src_w - 1.0)
+            x0 = int(math.floor(sx))
+            x1 = min(x0 + 1, src_w - 1)
+            wx = sx - x0
+            i00 = (y0 * src_w + x0) * channels
+            i01 = (y0 * src_w + x1) * channels
+            i10 = (y1 * src_w + x0) * channels
+            i11 = (y1 * src_w + x1) * channels
+            for ch in range(channels):
+                top = buf[i00 + ch] * (1.0 - wx) + buf[i01 + ch] * wx
+                bot = buf[i10 + ch] * (1.0 - wx) + buf[i11 + ch] * wx
+                out_buf[dst] = _clamp_u8(top * (1.0 - wy) + bot * wy)
+                dst += 1
+    out_shape: tuple[int, ...] = (
+        (target_h, target_w) if channels == 1 else (target_h, target_w, 3)
+    )
+    return _image_from_buffer(out_buf, out_shape)
+
+
+def _list_image_files(root: Path) -> list[Path]:
+    files = [
+        p
+        for p in root.rglob("*")
+        if p.is_file() and p.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS
+    ]
+    files.sort(key=lambda p: p.relative_to(root).as_posix().lower())
+    return files
+
+
+def _unwrap_single_wrapper_dir(root: Path) -> Path:
+    """Descend through a single non-class wrapper directory (e.g., ``output/``) if present."""
+    current = root
+    while True:
+        direct_images = [
+            p
+            for p in current.iterdir()
+            if p.is_file() and p.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS
+        ]
+        subdirs = [p for p in current.iterdir() if p.is_dir() and not p.name.startswith(".")]
+        if not direct_images and len(subdirs) == 1:
+            child = subdirs[0]
+            child_subdirs = [
+                p for p in child.iterdir() if p.is_dir() and not p.name.startswith(".")
+            ]
+            child_images = [
+                p
+                for p in child.iterdir()
+                if p.is_file() and p.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS
+            ]
+            # Unwrap if the single child either contains multiple class subdirs or flat images
+            if len(child_subdirs) > 1 or child_images:
+                current = child
+                continue
+        break
+    return current
+
+
+def _parse_mendeley_class_name(file_path: Path, effective_root: Path) -> str:
+    rel_parts = file_path.relative_to(effective_root).parts
+    if len(rel_parts) >= 2:
+        raw_name = rel_parts[0]
+    else:
+        stem = file_path.stem
+        prefix = re.split(r"[_-]", stem, maxsplit=1)[0]
+        raw_name = prefix if prefix else stem
+    return re.sub(r"\s+", "_", raw_name.strip().lower())
+
+
+def _parse_mpeg7_class_name(file_path: Path, effective_root: Path) -> str:
+    rel_parts = file_path.relative_to(effective_root).parts
+    if len(rel_parts) >= 2:
+        raw_name = rel_parts[0]
+    else:
+        stem = file_path.stem
+        cleaned = re.sub(r"[-_]\d+$", "", stem)
+        raw_name = cleaned if cleaned else stem
+    return re.sub(r"\s+", "_", raw_name.strip().lower())
+
+
+def _build_disk_dataset_samples(
+    files: Sequence[Path],
+    root: Path,
+    effective_root: Path,
+    dataset_name: str,
+    class_parser: Any,
+    resolution: tuple[int, int],
+    grayscale: bool,
+    max_per_class: int | None,
+    seed: int,
+) -> list[DatasetSample]:
+    target_res = validate_resolution(resolution)
+    if max_per_class is not None and max_per_class <= 0:
+        raise ValueError(f"max_per_class must be positive when set, got {max_per_class}.")
+
+    grouped: dict[str, list[Path]] = {}
+    for file_path in files:
+        cls_name = class_parser(file_path, effective_root)
+        grouped.setdefault(cls_name, []).append(file_path)
+
+    rng = random.Random(seed)
+    samples: list[DatasetSample] = []
+    for label_idx, cls_name in enumerate(sorted(grouped)):
+        cls_files = sorted(grouped[cls_name], key=lambda p: p.relative_to(root).as_posix().lower())
+        if max_per_class is not None and len(cls_files) > max_per_class:
+            indices = sorted(rng.sample(range(len(cls_files)), k=max_per_class))
+            cls_files = [cls_files[i] for i in indices]
+
+        for sample_idx, file_path in enumerate(cls_files):
+            img = load_image(file_path, grayscale=grayscale)
+            img = resize_image(img, target_res)
+            rel_posix = file_path.relative_to(root).as_posix()
+            samples.append(
+                DatasetSample(
+                    sample_id=f"{dataset_name}:{cls_name}:{sample_idx:05d}",
+                    image=img,
+                    label=label_idx,
+                    class_name=cls_name,
+                    dataset_name=dataset_name,
+                    resolution=target_res,
+                    perturbation=PerturbationConfig(perturbation_type="none", severity=0.0),
+                    source_path=rel_posix,
+                )
+            )
+    return samples
+
+
+@overload
+def load_mendeley_shapes(
+    data_dir: Path | str = DEFAULT_MENDELEY_DIR,
+    resolution: tuple[int, int] = DEFAULT_RESOLUTION,
+    grayscale: bool = False,
+    max_per_class: int | None = None,
+    split: Literal[False] = False,
+    train_ratio: float = 0.7,
+    val_ratio: float = 0.15,
+    test_ratio: float = 0.15,
+    seed: int = DEFAULT_SEED,
+) -> list[DatasetSample]: ...
+
+
+@overload
+def load_mendeley_shapes(
+    data_dir: Path | str = DEFAULT_MENDELEY_DIR,
+    resolution: tuple[int, int] = DEFAULT_RESOLUTION,
+    grayscale: bool = False,
+    max_per_class: int | None = None,
+    split: Literal[True] = True,
+    train_ratio: float = 0.7,
+    val_ratio: float = 0.15,
+    test_ratio: float = 0.15,
+    seed: int = DEFAULT_SEED,
+) -> DatasetSplit: ...
+
+
+def load_mendeley_shapes(
+    data_dir: Path | str = DEFAULT_MENDELEY_DIR,
+    resolution: tuple[int, int] = DEFAULT_RESOLUTION,
+    grayscale: bool = False,
+    max_per_class: int | None = None,
+    split: bool = False,
+    train_ratio: float = 0.7,
+    val_ratio: float = 0.15,
+    test_ratio: float = 0.15,
+    seed: int = DEFAULT_SEED,
+) -> list[DatasetSample] | DatasetSplit:
+    """Load the Mendeley 2D Geometric Shapes dataset from a local directory.
+
+    Supports both class-subdirectory trees (``<data_dir>/<class_name>/*.png``) and
+    flat filename-prefixed directories (``<data_dir>/<ClassName>_<id>.png``).
+    """
+    root = Path(data_dir)
+    if not root.exists() or not root.is_dir():
+        raise FileNotFoundError(
+            f"Mendeley 2D Geometric Shapes directory not found at '{root}'. "
+            f"Download the dataset locally and place class folders or shape images under "
+            f"'{DEFAULT_MENDELEY_DIR}' (gitignored; never commit raw image datasets)."
+        )
+
+    files = _list_image_files(root)
+    if not files:
+        raise FileNotFoundError(
+            f"No supported image files found under Mendeley directory '{root}'. "
+            f"Place the 9 geometric shape classes under '{DEFAULT_MENDELEY_DIR}/<class_name>/' "
+            f"or as '<ClassName>_<id>.png' files."
+        )
+
+    effective_root = _unwrap_single_wrapper_dir(root)
+    samples = _build_disk_dataset_samples(
+        files=files,
+        root=root,
+        effective_root=effective_root,
+        dataset_name="mendeley",
+        class_parser=_parse_mendeley_class_name,
+        resolution=resolution,
+        grayscale=grayscale,
+        max_per_class=max_per_class,
+        seed=seed,
+    )
+    if split:
+        return stratified_split(
+            samples,
+            train_ratio=train_ratio,
+            val_ratio=val_ratio,
+            test_ratio=test_ratio,
+            seed=seed,
+            dataset_name="mendeley",
+        )
+    return samples
+
+
+@overload
+def load_mpeg7_shapes(
+    data_dir: Path | str = DEFAULT_MPEG7_DIR,
+    resolution: tuple[int, int] = DEFAULT_RESOLUTION,
+    grayscale: bool = True,
+    max_per_class: int | None = None,
+    split: Literal[False] = False,
+    train_ratio: float = 0.7,
+    val_ratio: float = 0.15,
+    test_ratio: float = 0.15,
+    seed: int = DEFAULT_SEED,
+) -> list[DatasetSample]: ...
+
+
+@overload
+def load_mpeg7_shapes(
+    data_dir: Path | str = DEFAULT_MPEG7_DIR,
+    resolution: tuple[int, int] = DEFAULT_RESOLUTION,
+    grayscale: bool = True,
+    max_per_class: int | None = None,
+    split: Literal[True] = True,
+    train_ratio: float = 0.7,
+    val_ratio: float = 0.15,
+    test_ratio: float = 0.15,
+    seed: int = DEFAULT_SEED,
+) -> DatasetSplit: ...
+
+
+def load_mpeg7_shapes(
+    data_dir: Path | str = DEFAULT_MPEG7_DIR,
+    resolution: tuple[int, int] = DEFAULT_RESOLUTION,
+    grayscale: bool = True,
+    max_per_class: int | None = None,
+    split: bool = False,
+    train_ratio: float = 0.7,
+    val_ratio: float = 0.15,
+    test_ratio: float = 0.15,
+    seed: int = DEFAULT_SEED,
+) -> list[DatasetSample] | DatasetSplit:
+    """Load the MPEG-7 CE-Shape-1 silhouette dataset from a local directory.
+
+    Supports both flat ``<class_name>-<idx>.gif/.png`` files (standard MPEG-7
+    naming) and ``<data_dir>/<class_name>/*`` subdirectory layouts.
+    """
+    root = Path(data_dir)
+    if not root.exists() or not root.is_dir():
+        raise FileNotFoundError(
+            f"MPEG-7 CE-Shape-1 directory not found at '{root}'. "
+            f"Place the 70-class silhouette images locally under '{DEFAULT_MPEG7_DIR}' "
+            f"(gitignored; never commit raw image datasets)."
+        )
+
+    files = _list_image_files(root)
+    if not files:
+        raise FileNotFoundError(
+            f"No supported silhouette images found under MPEG-7 directory '{root}'. "
+            f"Place '<class>-<index>.gif/.png' files or class subdirectories inside "
+            f"'{DEFAULT_MPEG7_DIR}'."
+        )
+
+    effective_root = _unwrap_single_wrapper_dir(root)
+    samples = _build_disk_dataset_samples(
+        files=files,
+        root=root,
+        effective_root=effective_root,
+        dataset_name="mpeg7",
+        class_parser=_parse_mpeg7_class_name,
+        resolution=resolution,
+        grayscale=grayscale,
+        max_per_class=max_per_class,
+        seed=seed,
+    )
+    if split:
+        return stratified_split(
+            samples,
+            train_ratio=train_ratio,
+            val_ratio=val_ratio,
+            test_ratio=test_ratio,
+            seed=seed,
+            dataset_name="mpeg7",
+        )
+    return samples
