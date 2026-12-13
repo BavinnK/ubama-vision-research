@@ -32,8 +32,15 @@ ROBUSTNESS_PERTURBATIONS: tuple[str, ...] = (
 
 
 def _to_sequence(values: Iterable[Any]) -> list[Any]:
-    """Convert sequences, iterables, or array-likes (.tolist()) into a Python list."""
+    """Convert sequences, iterables, or array-likes (.tolist()) into a Python list.
+
+    3D/4D image-batch arrays (e.g., ``(N, H, W)`` or ``(N, H, W, 3)``) are unpacked
+    along axis 0 into per-image slices rather than nested Python pixel lists.
+    """
     if hasattr(values, "tolist"):
+        ndim = getattr(values, "ndim", None)
+        if isinstance(ndim, int) and ndim >= 3:
+            return list(values)
         converted = values.tolist()
         if isinstance(converted, list):
             return converted
@@ -44,10 +51,14 @@ def _to_sequence(values: Iterable[Any]) -> list[Any]:
 
 
 def _validate_confidence(confidence: float) -> float:
-    """Validate confidence level in (0, 1)."""
+    """Validate confidence level in (0, 1) with a representable two-sided quantile."""
     conf = float(confidence)
-    if not (0.0 < conf < 1.0) or math.isnan(conf):
+    if not math.isfinite(conf) or not (0.0 < conf < 1.0):
         raise ValueError(f"confidence must be strictly between 0 and 1, got {confidence!r}.")
+    if 0.5 + conf / 2.0 >= 1.0:
+        raise ValueError(
+            f"confidence {confidence!r} is too close to 1.0 for float64 quantile evaluation."
+        )
     return conf
 
 
@@ -171,6 +182,137 @@ def normal_confidence_interval(
         upper=mean_val + margin,
         confidence=conf,
         method="normal",
+        n_samples=n,
+        std_error=std_err,
+    )
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    """Evaluate continued fraction for the regularized incomplete beta function."""
+    max_iter = 200
+    eps = 3.0e-12
+    fpmin = 1.0e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _reg_inc_beta(a: float, b: float, x: float) -> float:
+    """Compute regularized incomplete beta function I_x(a, b) in pure stdlib."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b)
+        - math.lgamma(a)
+        - math.lgamma(b)
+        + a * math.log(x)
+        + b * math.log(1.0 - x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def _student_t_cdf(t_val: float, df: int) -> float:
+    """Compute Student's t cumulative distribution function for t_val >= 0."""
+    x = df / (df + t_val * t_val)
+    return 1.0 - 0.5 * _reg_inc_beta(df / 2.0, 0.5, x)
+
+
+def _student_t_critical(df: int, confidence: float) -> float:
+    """Compute two-sided Student's t critical value t_{df, 0.5 + confidence/2}."""
+    p = 0.5 + confidence / 2.0
+    if df == 1:
+        return math.tan(math.pi * (p - 0.5))
+    if df == 2:
+        q = 2.0 * p - 1.0
+        return q / math.sqrt(2.0 * p * (1.0 - p))
+    lo = statistics.NormalDist().inv_cdf(p)
+    hi = max(lo * 2.0, 2.0)
+    for _ in range(100):
+        if _student_t_cdf(hi, df) >= p:
+            break
+        hi *= 2.0
+    for _ in range(80):
+        mid = 0.5 * (lo + hi)
+        if _student_t_cdf(mid, df) < p:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def _bounded_t_confidence_interval(
+    values: Iterable[float],
+    confidence: float = 0.95,
+    lower_bound: float = 0.0,
+    upper_bound: float = 1.0,
+    method: str = "normal",
+) -> ConfidenceInterval:
+    """Compute a finite-sample Student's t CI clamped to [lower_bound, upper_bound]."""
+    conf = _validate_confidence(confidence)
+    seq = [float(v) for v in _to_sequence(values)]
+    if not seq:
+        raise ValueError("values must not be empty.")
+    if any(not math.isfinite(v) for v in seq):
+        raise ValueError("values must contain only finite numbers.")
+
+    n = len(seq)
+    mean_val = statistics.fmean(seq)
+    if n == 1:
+        clamped = min(upper_bound, max(lower_bound, mean_val))
+        return ConfidenceInterval(
+            estimate=mean_val,
+            lower=clamped,
+            upper=clamped,
+            confidence=conf,
+            method=method,
+            n_samples=1,
+            std_error=0.0,
+        )
+
+    std_val = statistics.stdev(seq)
+    std_err = std_val / math.sqrt(n)
+    t_crit = _student_t_critical(n - 1, conf)
+    margin = t_crit * std_err
+    return ConfidenceInterval(
+        estimate=mean_val,
+        lower=max(lower_bound, min(mean_val, mean_val - margin)),
+        upper=min(upper_bound, max(mean_val, mean_val + margin)),
+        confidence=conf,
+        method=method,
         n_samples=n,
         std_error=std_err,
     )
@@ -590,6 +732,8 @@ def compute_classification_metrics(
             if reject_label is None or p != reject_label
         ]
         acc_pred = [p for p in pred_seq if reject_label is None or p != reject_label]
+        acc_present = set(acc_true) | set(acc_pred)
+        acc_labels = [lbl for lbl in label_list if lbl in acc_present]
         (
             _,
             acc_accuracy,
@@ -602,7 +746,7 @@ def compute_classification_metrics(
             _,
             _,
             _,
-        ) = _aggregate_class_scores(acc_true, acc_pred, label_list, reject_label, zero_division)
+        ) = _aggregate_class_scores(acc_true, acc_pred, acc_labels, reject_label, zero_division)
 
     pred_columns = list(label_list)
     if reject_label is not None:
@@ -712,25 +856,29 @@ def measure_latency(
         fn(sample_seq[i % n_images])
 
     outputs: list[Any] = []
-    timings_ms: list[float] = []
+    per_image_runs: list[list[float]] = [[] for _ in range(n_images)]
+    total_ms = 0.0
     for rep in range(repeats):
-        for sample in sample_seq:
+        for img_idx, sample in enumerate(sample_seq):
             start_ns = time.perf_counter_ns()
             result = fn(sample)
             elapsed_ns = time.perf_counter_ns() - start_ns
-            timings_ms.append(elapsed_ns / 1_000_000.0)
+            elapsed_ms = elapsed_ns / 1_000_000.0
+            per_image_runs[img_idx].append(elapsed_ms)
+            total_ms += elapsed_ms
             if rep == 0:
                 outputs.append(result)
 
-    sorted_ms = sorted(timings_ms)
-    mean_ms = statistics.fmean(timings_ms)
-    median_ms = statistics.median(timings_ms)
-    std_ms = statistics.stdev(timings_ms) if len(timings_ms) > 1 else 0.0
+    per_image_ms = [statistics.fmean(runs) for runs in per_image_runs]
+    sorted_ms = sorted(per_image_ms)
+    mean_ms = statistics.fmean(per_image_ms)
+    median_ms = statistics.median(per_image_ms)
+    std_ms = statistics.stdev(per_image_ms) if len(per_image_ms) > 1 else 0.0
     if ci_method == "normal":
-        ci = normal_confidence_interval(timings_ms, confidence=confidence)
+        ci = normal_confidence_interval(per_image_ms, confidence=confidence)
     else:
         ci = bootstrap_confidence_interval(
-            timings_ms,
+            per_image_ms,
             confidence=confidence,
             n_resamples=n_resamples,
             seed=seed,
@@ -743,7 +891,7 @@ def measure_latency(
         min_ms_per_image=sorted_ms[0],
         max_ms_per_image=sorted_ms[-1],
         p95_ms_per_image=_percentile(sorted_ms, 0.95),
-        total_ms=sum(timings_ms),
+        total_ms=total_ms,
         n_images=n_images,
         warmup_runs=warmup,
         repeats=repeats,
@@ -949,6 +1097,7 @@ def measure_memory(
     was_tracing = tracemalloc.is_tracing()
     before_cur = 0
     if was_tracing:
+        tracemalloc.reset_peak()
         before_cur, _ = tracemalloc.get_traced_memory()
     else:
         tracemalloc.start()
@@ -1037,7 +1186,9 @@ def _log_log_slope(xs: Sequence[float], ys: Sequence[float]) -> float | None:
     """Compute OLS slope of log(y) against log(x) if well-defined."""
     if len(xs) < 2 or len(xs) != len(ys):
         return None
-    if any(x <= 0.0 for x in xs) or any(y <= 0.0 for y in ys):
+    if any(not math.isfinite(x) or x <= 0.0 for x in xs) or any(
+        not math.isfinite(y) or y <= 0.0 for y in ys
+    ):
         return None
     log_x = [math.log(x) for x in xs]
     log_y = [math.log(y) for y in ys]
@@ -1182,7 +1333,11 @@ class RobustnessCurveReport:
 
 
 def _is_numeric_level(level: Any) -> bool:
-    return isinstance(level, (int, float)) and not isinstance(level, bool)
+    return (
+        isinstance(level, (int, float))
+        and not isinstance(level, bool)
+        and math.isfinite(float(level))
+    )
 
 
 def _is_seq_like(obj: Any) -> bool:
@@ -1228,7 +1383,14 @@ def _normalize_level_entries(
         raise ValueError("level_predictions must not be empty.")
 
     normalized: list[tuple[Any, list[tuple[Sequence[Any], Sequence[Any]]]]] = []
+    seen_levels: set[Any] = set()
     for lvl, payload in raw_items:
+        if isinstance(lvl, float) and not math.isfinite(lvl):
+            raise ValueError(f"Perturbation level must be finite, got {lvl!r}.")
+        level_key: Any = float(lvl) if _is_numeric_level(lvl) else lvl
+        if level_key in seen_levels:
+            raise ValueError(f"Duplicate perturbation level {lvl!r} in level_predictions.")
+        seen_levels.add(level_key)
         if _is_prediction_pair(payload) and not (
             _is_prediction_pair(payload[0]) and _is_prediction_pair(payload[1])
         ):
@@ -1244,6 +1406,81 @@ def _normalize_level_entries(
     if all(_is_numeric_level(lvl) for lvl, _ in normalized):
         normalized.sort(key=lambda item: float(item[0]))
     return normalized
+
+
+def _bootstrap_selective_accuracy_ci(
+    y_true: Sequence[Any],
+    y_pred: Sequence[Any],
+    labels: Sequence[Any] | None,
+    reject_label: Any,
+    confidence: float,
+    n_resamples: int,
+    seed: int,
+    max_redraws_per_replicate: int = 64,
+) -> ConfidenceInterval:
+    """Compute paired bootstrap CI for accepted_accuracy conditioned on >=1 accepted sample."""
+    conf = _validate_confidence(confidence)
+    if n_resamples < 1:
+        raise ValueError(f"n_resamples must be >= 1, got {n_resamples}.")
+
+    base_rep = compute_classification_metrics(
+        y_true, y_pred, labels=labels, reject_label=reject_label
+    )
+    estimate = base_rep.accepted_accuracy
+    n = len(y_true)
+    if base_rep.accepted_samples == 0:
+        return ConfidenceInterval(
+            estimate=estimate,
+            lower=estimate,
+            upper=estimate,
+            confidence=conf,
+            method="bootstrap_percentile_paired",
+            n_samples=0,
+            std_error=0.0,
+            n_resamples=n_resamples,
+            seed=seed,
+        )
+
+    indices = list(range(n))
+    is_accepted = [reject_label is None or p != reject_label for p in y_pred]
+    rng = random.Random(seed)
+    boot_stats: list[float] = []
+    for _ in range(n_resamples):
+        chosen: list[int] | None = None
+        for _attempt in range(max_redraws_per_replicate):
+            candidate = rng.choices(indices, k=n)
+            if any(is_accepted[i] for i in candidate):
+                chosen = candidate
+                break
+        if chosen is None:
+            continue
+        acc_correct = 0
+        acc_total = 0
+        for i in chosen:
+            if is_accepted[i]:
+                acc_total += 1
+                if y_true[i] == y_pred[i]:
+                    acc_correct += 1
+        boot_stats.append(acc_correct / acc_total)
+
+    if not boot_stats:
+        boot_stats = [estimate]
+    boot_stats.sort()
+    alpha = 1.0 - conf
+    lower = _percentile(boot_stats, alpha / 2.0)
+    upper = _percentile(boot_stats, 1.0 - alpha / 2.0)
+    std_err = statistics.stdev(boot_stats) if len(boot_stats) > 1 else 0.0
+    return ConfidenceInterval(
+        estimate=estimate,
+        lower=lower,
+        upper=upper,
+        confidence=conf,
+        method="bootstrap_percentile_paired",
+        n_samples=base_rep.accepted_samples,
+        std_error=std_err,
+        n_resamples=len(boot_stats),
+        seed=seed,
+    )
 
 
 def evaluate_robustness_curve(
@@ -1264,6 +1501,7 @@ def evaluate_robustness_curve(
     if ci_method not in {"bootstrap", "normal"}:
         raise ValueError(f"Unsupported ci_method {ci_method!r}; use 'bootstrap' or 'normal'.")
 
+    conf = _validate_confidence(confidence)
     normalized = _normalize_level_entries(level_predictions)
     points: list[RobustnessPoint] = []
     label_seq = list(dict.fromkeys(_to_sequence(labels))) if labels is not None else None
@@ -1273,58 +1511,105 @@ def evaluate_robustness_curve(
             y_true, y_pred = trials[0]
             level_seed = seed + idx
 
-            def _acc(yt: Sequence[Any], yp: Sequence[Any]) -> float:
-                return compute_classification_metrics(
-                    yt, yp, labels=label_seq, reject_label=reject_label
-                ).accuracy
-
-            def _acc_sel(yt: Sequence[Any], yp: Sequence[Any]) -> float:
-                return compute_classification_metrics(
-                    yt, yp, labels=label_seq, reject_label=reject_label
-                ).accepted_accuracy
-
             def _macro_f1(yt: Sequence[Any], yp: Sequence[Any]) -> float:
                 return compute_classification_metrics(
                     yt, yp, labels=label_seq, reject_label=reject_label
                 ).macro_f1
 
-            def _rej(yt: Sequence[Any], yp: Sequence[Any]) -> float:
-                return compute_classification_metrics(
-                    yt, yp, labels=label_seq, reject_label=reject_label
-                ).rejection_rate
+            if ci_method == "normal":
+                rep = compute_classification_metrics(
+                    y_true, y_pred, labels=label_seq, reject_label=reject_label
+                )
+                n_correct = sum(
+                    1
+                    for t, p in zip(y_true, y_pred, strict=True)
+                    if t == p and (reject_label is None or p != reject_label)
+                )
+                acc_ci = wilson_confidence_interval(
+                    n_correct, rep.total_samples, confidence=conf
+                )
+                rej_ci = wilson_confidence_interval(
+                    rep.rejected_samples, rep.total_samples, confidence=conf
+                )
+                if rep.accepted_samples > 0:
+                    acc_sel_ci = wilson_confidence_interval(
+                        n_correct, rep.accepted_samples, confidence=conf
+                    )
+                else:
+                    acc_sel_ci = ConfidenceInterval(
+                        estimate=rep.accepted_accuracy,
+                        lower=rep.accepted_accuracy,
+                        upper=rep.accepted_accuracy,
+                        confidence=conf,
+                        method="wilson",
+                        n_samples=0,
+                        std_error=0.0,
+                    )
+                boot_f1 = bootstrap_metric_ci(
+                    y_true,
+                    y_pred,
+                    _macro_f1,
+                    confidence=conf,
+                    n_resamples=n_resamples,
+                    seed=level_seed,
+                )
+                z = statistics.NormalDist().inv_cdf(0.5 + conf / 2.0)
+                margin_f1 = z * boot_f1.std_error
+                f1_ci = ConfidenceInterval(
+                    estimate=boot_f1.estimate,
+                    lower=max(0.0, boot_f1.estimate - margin_f1),
+                    upper=min(1.0, boot_f1.estimate + margin_f1),
+                    confidence=conf,
+                    method="normal",
+                    n_samples=rep.total_samples,
+                    std_error=boot_f1.std_error,
+                    n_resamples=n_resamples,
+                    seed=level_seed,
+                )
+            else:
+                def _acc(yt: Sequence[Any], yp: Sequence[Any]) -> float:
+                    return compute_classification_metrics(
+                        yt, yp, labels=label_seq, reject_label=reject_label
+                    ).accuracy
 
-            acc_ci = bootstrap_metric_ci(
-                y_true,
-                y_pred,
-                _acc,
-                confidence=confidence,
-                n_resamples=n_resamples,
-                seed=level_seed,
-            )
-            acc_sel_ci = bootstrap_metric_ci(
-                y_true,
-                y_pred,
-                _acc_sel,
-                confidence=confidence,
-                n_resamples=n_resamples,
-                seed=level_seed,
-            )
-            f1_ci = bootstrap_metric_ci(
-                y_true,
-                y_pred,
-                _macro_f1,
-                confidence=confidence,
-                n_resamples=n_resamples,
-                seed=level_seed,
-            )
-            rej_ci = bootstrap_metric_ci(
-                y_true,
-                y_pred,
-                _rej,
-                confidence=confidence,
-                n_resamples=n_resamples,
-                seed=level_seed,
-            )
+                def _rej(yt: Sequence[Any], yp: Sequence[Any]) -> float:
+                    return compute_classification_metrics(
+                        yt, yp, labels=label_seq, reject_label=reject_label
+                    ).rejection_rate
+
+                acc_ci = bootstrap_metric_ci(
+                    y_true,
+                    y_pred,
+                    _acc,
+                    confidence=conf,
+                    n_resamples=n_resamples,
+                    seed=level_seed,
+                )
+                acc_sel_ci = _bootstrap_selective_accuracy_ci(
+                    y_true,
+                    y_pred,
+                    labels=label_seq,
+                    reject_label=reject_label,
+                    confidence=conf,
+                    n_resamples=n_resamples,
+                    seed=level_seed,
+                )
+                f1_ci = bootstrap_metric_ci(
+                    y_true,
+                    y_pred,
+                    _macro_f1,
+                    confidence=conf,
+                    n_resamples=n_resamples,
+                    seed=level_seed,
+                )
+                rej_ci = bootstrap_metric_ci(
+                    y_true,
+                    y_pred,
+                    _rej,
+                    confidence=conf,
+                    n_resamples=n_resamples,
+                    seed=level_seed,
+                )
             n_samples = len(y_true)
         else:
             reports = [
@@ -1338,23 +1623,23 @@ def evaluate_robustness_curve(
             f1s = [r.macro_f1 for r in reports]
             rejs = [r.rejection_rate for r in reports]
             if ci_method == "normal":
-                acc_ci = normal_confidence_interval(accs, confidence=confidence)
-                acc_sel_ci = normal_confidence_interval(sel_accs, confidence=confidence)
-                f1_ci = normal_confidence_interval(f1s, confidence=confidence)
-                rej_ci = normal_confidence_interval(rejs, confidence=confidence)
+                acc_ci = _bounded_t_confidence_interval(accs, confidence=conf)
+                acc_sel_ci = _bounded_t_confidence_interval(sel_accs, confidence=conf)
+                f1_ci = _bounded_t_confidence_interval(f1s, confidence=conf)
+                rej_ci = _bounded_t_confidence_interval(rejs, confidence=conf)
             else:
                 level_seed = seed + idx
                 acc_ci = bootstrap_confidence_interval(
-                    accs, confidence=confidence, n_resamples=n_resamples, seed=level_seed
+                    accs, confidence=conf, n_resamples=n_resamples, seed=level_seed
                 )
                 acc_sel_ci = bootstrap_confidence_interval(
-                    sel_accs, confidence=confidence, n_resamples=n_resamples, seed=level_seed
+                    sel_accs, confidence=conf, n_resamples=n_resamples, seed=level_seed
                 )
                 f1_ci = bootstrap_confidence_interval(
-                    f1s, confidence=confidence, n_resamples=n_resamples, seed=level_seed
+                    f1s, confidence=conf, n_resamples=n_resamples, seed=level_seed
                 )
                 rej_ci = bootstrap_confidence_interval(
-                    rejs, confidence=confidence, n_resamples=n_resamples, seed=level_seed
+                    rejs, confidence=conf, n_resamples=n_resamples, seed=level_seed
                 )
             n_samples = sum(r.total_samples for r in reports)
 
