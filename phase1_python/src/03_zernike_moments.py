@@ -9,8 +9,15 @@ library only while accepting nested lists, 3D (H, W, C) images,
 
 from __future__ import annotations
 
+import argparse
+import importlib.util
+import json
 import math
+import statistics
+import sys
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 
@@ -716,3 +723,727 @@ def extract_zernike_features(
         op_counter=op_counter,
     )
     return result.magnitudes
+
+
+def _load_metrics_module() -> Any:
+    """Load sibling phase1_python/src/metrics.py without requiring package setup."""
+    module_name = "ubama_metrics"
+    if module_name in sys.modules:
+        return sys.modules[module_name]
+    metrics_path = Path(__file__).resolve().with_name("metrics.py")
+    spec = importlib.util.spec_from_file_location(module_name, metrics_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load shared metrics harness from {metrics_path}.")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_dataset_prep_module() -> Any:
+    """Load sibling phase1_python/src/01_dataset_preparation.py."""
+    module_name = "ubama_dataset_preparation"
+    if module_name in sys.modules:
+        return sys.modules[module_name]
+    ds_path = Path(__file__).resolve().with_name("01_dataset_preparation.py")
+    spec = importlib.util.spec_from_file_location(module_name, ds_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load dataset preparation module from {ds_path}.")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@dataclass(frozen=True)
+class ZernikeClassifierConfig:
+    """Configuration for the M2 LUT-ready Zernike Moments baseline classifier."""
+
+    max_order: int = 8
+    lut_mode: str = "basis"
+    lut_size: int = 64
+    n_radial_bins: int = 1024
+    normalize_pose: bool = True
+    rms_scale_factor: float = 2.2
+    classifier_type: str = "knn"
+    k_neighbors: int = 3
+    threshold: float | str | None = "otsu"
+    auto_polarity: bool = True
+    standardize: bool = True
+    reject_distance_threshold: float | None = None
+    reject_label: Any = None
+    dtype_bytes: int = 8
+
+    def __post_init__(self) -> None:
+        if self.max_order < 0:
+            raise ValueError(f"max_order must be >= 0, got {self.max_order}.")
+        if self.lut_mode not in {"basis", "radial", "none"}:
+            raise ValueError(
+                f"lut_mode must be 'basis', 'radial', or 'none', got {self.lut_mode!r}."
+            )
+        if self.lut_size < 4:
+            raise ValueError(f"lut_size must be >= 4, got {self.lut_size}.")
+        if self.n_radial_bins < 2:
+            raise ValueError(f"n_radial_bins must be >= 2, got {self.n_radial_bins}.")
+        if self.rms_scale_factor <= 0.0:
+            raise ValueError(f"rms_scale_factor must be > 0, got {self.rms_scale_factor}.")
+        if self.classifier_type not in {"knn", "nearest_centroid"}:
+            raise ValueError(
+                "classifier_type must be 'knn' or 'nearest_centroid', "
+                f"got {self.classifier_type!r}."
+            )
+        if self.k_neighbors < 1:
+            raise ValueError(f"k_neighbors must be >= 1, got {self.k_neighbors}.")
+        if isinstance(self.threshold, str) and self.threshold != "otsu":
+            raise ValueError(
+                f"Unsupported string threshold {self.threshold!r}; expected 'otsu'."
+            )
+        if self.reject_distance_threshold is not None and self.reject_distance_threshold < 0.0:
+            raise ValueError(
+                "reject_distance_threshold must be >= 0, "
+                f"got {self.reject_distance_threshold}."
+            )
+        if self.dtype_bytes not in (4, 8):
+            raise ValueError(f"dtype_bytes must be 4 or 8, got {self.dtype_bytes}.")
+
+
+class ZernikeMomentsClassifier:
+    """Deterministic k-NN or nearest-centroid classifier over Zernike magnitudes."""
+
+    def __init__(self, config: ZernikeClassifierConfig | None = None) -> None:
+        self.config = config if config is not None else ZernikeClassifierConfig()
+        self.orders = zernike_orders(self.config.max_order)
+        self.n_features = len(self.orders)
+        self._is_fitted = False
+        self._feature_means: tuple[float, ...] = (0.0,) * self.n_features
+        self._feature_stds: tuple[float, ...] = (1.0,) * self.n_features
+        self._classes: tuple[Any, ...] = ()
+        self._train_features: list[tuple[float, ...]] = []
+        self._train_labels: list[Any] = []
+        self._centroids: dict[Any, tuple[float, ...]] = {}
+
+        self._radial_lut: RadialPolynomialLUT | None = (
+            RadialPolynomialLUT(
+                max_order=self.config.max_order,
+                n_bins=self.config.n_radial_bins,
+                dtype_bytes=self.config.dtype_bytes,
+            )
+            if self.config.lut_mode == "radial"
+            else None
+        )
+        self._canonical_basis_lut: ZernikeBasisLUT | None = (
+            ZernikeBasisLUT(
+                height=self.config.lut_size,
+                width=self.config.lut_size,
+                max_order=self.config.max_order,
+                dtype_bytes=self.config.dtype_bytes,
+            )
+            if (self.config.lut_mode == "basis" and self.config.normalize_pose)
+            else None
+        )
+        self._shape_basis_luts: dict[tuple[int, int], ZernikeBasisLUT] = {}
+
+    def _get_basis_lut_for_image(self, image: Any) -> ZernikeBasisLUT | None:
+        if self.config.lut_mode != "basis":
+            return None
+        if self._canonical_basis_lut is not None:
+            return self._canonical_basis_lut
+        grid = _to_2d_float_grid(image)
+        shape = (len(grid), len(grid[0]))
+        lut = self._shape_basis_luts.get(shape)
+        if lut is None:
+            lut = ZernikeBasisLUT(
+                height=shape[0],
+                width=shape[1],
+                max_order=self.config.max_order,
+                dtype_bytes=self.config.dtype_bytes,
+            )
+            self._shape_basis_luts[shape] = lut
+        return lut
+
+    def _extract_raw_features(
+        self,
+        image: Any,
+        op_counter: Any = None,
+    ) -> tuple[float, ...]:
+        basis_lut = self._get_basis_lut_for_image(image)
+        return extract_zernike_features(
+            image,
+            max_order=self.config.max_order,
+            threshold=self.config.threshold,
+            auto_polarity=self.config.auto_polarity,
+            normalize_pose=self.config.normalize_pose,
+            rms_scale_factor=self.config.rms_scale_factor,
+            basis_lut=basis_lut,
+            radial_lut=self._radial_lut,
+            op_counter=op_counter,
+        )
+
+    def _standardize_vector(
+        self,
+        vec: tuple[float, ...],
+        op_counter: Any = None,
+    ) -> tuple[float, ...]:
+        if not self.config.standardize:
+            return vec
+        scaled = tuple(
+            (v - m) / s
+            for v, m, s in zip(vec, self._feature_means, self._feature_stds, strict=True)
+        )
+        if op_counter is not None:
+            op_counter.add_flops(2 * self.n_features)
+        return scaled
+
+    @staticmethod
+    def _sq_euclidean(
+        a: tuple[float, ...],
+        b: tuple[float, ...],
+        op_counter: Any = None,
+    ) -> float:
+        dist_sq = 0.0
+        for x, y in zip(a, b, strict=True):
+            diff = x - y
+            dist_sq += diff * diff
+        if op_counter is not None:
+            op_counter.add_flops(3 * len(a))
+        return dist_sq
+
+    def fit(
+        self,
+        images: Iterable[Any],
+        labels: Iterable[Any],
+    ) -> ZernikeMomentsClassifier:
+        """Fit standardization statistics and prototypes/centroids from training splits."""
+        image_list = list(images)
+        label_list = labels.tolist() if hasattr(labels, "tolist") else list(labels)
+        if not image_list:
+            raise ValueError("Training images must not be empty.")
+        if len(image_list) != len(label_list):
+            raise ValueError(
+                f"Training images/labels length mismatch: {len(image_list)} != {len(label_list)}."
+            )
+        if self.config.reject_label is not None and any(
+            lbl == self.config.reject_label for lbl in label_list
+        ):
+            raise ValueError("Training labels must not contain reject_label.")
+
+        raw_feats = [self._extract_raw_features(img) for img in image_list]
+
+        if self.config.standardize:
+            means: list[float] = []
+            stds: list[float] = []
+            for dim in range(self.n_features):
+                col = [feat[dim] for feat in raw_feats]
+                means.append(statistics.fmean(col))
+                std_val = statistics.pstdev(col)
+                stds.append(std_val if std_val > 1e-12 else 1.0)
+            self._feature_means = tuple(means)
+            self._feature_stds = tuple(stds)
+        else:
+            self._feature_means = (0.0,) * self.n_features
+            self._feature_stds = (1.0,) * self.n_features
+
+        scaled_feats = [self._standardize_vector(feat) for feat in raw_feats]
+        self._train_features = scaled_feats
+        self._train_labels = list(label_list)
+        self._classes = tuple(dict.fromkeys(self._train_labels))
+
+        centroids: dict[Any, tuple[float, ...]] = {}
+        for cls in self._classes:
+            cls_vecs = [
+                feat
+                for feat, lbl in zip(scaled_feats, self._train_labels, strict=True)
+                if lbl == cls
+            ]
+            centroids[cls] = tuple(
+                statistics.fmean(vec[dim] for vec in cls_vecs)
+                for dim in range(self.n_features)
+            )
+        self._centroids = centroids
+        self._is_fitted = True
+        return self
+
+    def predict_one(self, image: Any, op_counter: Any = None) -> Any:
+        """Predict class label (or reject_label) for a single image."""
+        if not self._is_fitted:
+            raise RuntimeError(
+                "ZernikeMomentsClassifier must be fitted before calling predict_one."
+            )
+
+        feat = self._extract_raw_features(image, op_counter=op_counter)
+        vec = self._standardize_vector(feat, op_counter=op_counter)
+
+        if self.config.classifier_type == "nearest_centroid":
+            best_label = self._classes[0]
+            best_dist_sq = math.inf
+            for cls in self._classes:
+                dist_sq = self._sq_euclidean(vec, self._centroids[cls], op_counter=op_counter)
+                if op_counter is not None:
+                    op_counter.add_comparisons(1)
+                if dist_sq < best_dist_sq:
+                    best_dist_sq = dist_sq
+                    best_label = cls
+            nearest_dist = math.sqrt(best_dist_sq)
+        else:
+            dists = [
+                (self._sq_euclidean(vec, proto, op_counter=op_counter), idx, lbl)
+                for idx, (proto, lbl) in enumerate(
+                    zip(self._train_features, self._train_labels, strict=True)
+                )
+            ]
+            dists.sort(key=lambda item: (item[0], item[1]))
+            k = min(self.config.k_neighbors, len(dists))
+            top_k = dists[:k]
+            nearest_dist = math.sqrt(top_k[0][0])
+
+            vote_counts: dict[Any, int] = {}
+            dist_sums: dict[Any, float] = {}
+            for d_sq, _, lbl in top_k:
+                vote_counts[lbl] = vote_counts.get(lbl, 0) + 1
+                dist_sums[lbl] = dist_sums.get(lbl, 0.0) + d_sq
+            if op_counter is not None:
+                op_counter.add_comparisons(len(dists))
+
+            best_label = min(
+                vote_counts,
+                key=lambda lbl: (-vote_counts[lbl], dist_sums[lbl], self._classes.index(lbl)),
+            )
+
+        if self.config.reject_distance_threshold is not None:
+            if op_counter is not None:
+                op_counter.add_comparisons(1)
+            if nearest_dist > self.config.reject_distance_threshold:
+                return self.config.reject_label
+        return best_label
+
+    def predict(self, images: Iterable[Any], op_counter: Any = None) -> list[Any]:
+        """Predict class labels for an iterable of images."""
+        return [self.predict_one(img, op_counter=op_counter) for img in images]
+
+    def lut_nbytes(self) -> int:
+        """Return precomputed LUT footprint in bytes."""
+        total = 0
+        if self._radial_lut is not None:
+            total += self._radial_lut.nbytes
+        if self._canonical_basis_lut is not None:
+            total += self._canonical_basis_lut.nbytes
+        total += sum(lut.nbytes for lut in self._shape_basis_luts.values())
+        return total
+
+    def estimate_static_bytes(self) -> int:
+        """Estimate static float64 prototype/centroid + LUT footprint in bytes."""
+        lut_bytes = self.lut_nbytes()
+        if not self._is_fitted:
+            return lut_bytes
+        n_vecs = (
+            len(self._centroids)
+            if self.config.classifier_type == "nearest_centroid"
+            else len(self._train_features)
+        )
+        model_bytes = (n_vecs * self.n_features + 2 * self.n_features) * 8
+        return model_bytes + lut_bytes
+
+
+def benchmark_lut_vs_direct(
+    images: Sequence[Any],
+    *,
+    max_order: int = 8,
+    threshold: float | str | None = "otsu",
+    auto_polarity: bool = True,
+    n_radial_bins: int = 1024,
+    warmup: int = 1,
+    repeats: int = 1,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Benchmark direct, radial LUT, and basis LUT Zernike extraction on identical images."""
+    img_list = list(images)
+    if not img_list:
+        raise ValueError("images must not be empty.")
+
+    first_grid = _to_2d_float_grid(img_list[0])
+    height, width = len(first_grid), len(first_grid[0])
+    for img in img_list[1:]:
+        g = _to_2d_float_grid(img)
+        if (len(g), len(g[0])) != (height, width):
+            raise ValueError("All images in benchmark_lut_vs_direct must share the same shape.")
+
+    metrics_mod = _load_metrics_module()
+    radial_lut = RadialPolynomialLUT(max_order=max_order, n_bins=n_radial_bins)
+    basis_lut = ZernikeBasisLUT(height=height, width=width, max_order=max_order)
+
+    def run_direct(img: Any, counter: Any = None) -> tuple[float, ...]:
+        return extract_zernike_features(
+            img,
+            max_order=max_order,
+            threshold=threshold,
+            auto_polarity=auto_polarity,
+            normalize_pose=False,
+            op_counter=counter,
+        )
+
+    def run_radial(img: Any, counter: Any = None) -> tuple[float, ...]:
+        return extract_zernike_features(
+            img,
+            max_order=max_order,
+            threshold=threshold,
+            auto_polarity=auto_polarity,
+            normalize_pose=False,
+            radial_lut=radial_lut,
+            op_counter=counter,
+        )
+
+    def run_basis(img: Any, counter: Any = None) -> tuple[float, ...]:
+        return extract_zernike_features(
+            img,
+            max_order=max_order,
+            threshold=threshold,
+            auto_polarity=auto_polarity,
+            normalize_pose=False,
+            basis_lut=basis_lut,
+            op_counter=counter,
+        )
+
+    modes: list[tuple[str, Any, int]] = [
+        ("direct", run_direct, 0),
+        ("radial_lut", run_radial, radial_lut.nbytes),
+        ("basis_lut", run_basis, basis_lut.nbytes),
+    ]
+
+    summary: dict[str, Any] = {}
+    outputs_by_mode: dict[str, list[tuple[float, ...]]] = {}
+    for name, fn, static_bytes in modes:
+        feats, lat_rep = metrics_mod.measure_latency(
+            fn,
+            img_list,
+            warmup=warmup,
+            repeats=repeats,
+            seed=seed,
+        )
+        _, ops_rep = metrics_mod.measure_ops(
+            fn,
+            img_list,
+            big_o="O(M * H * W)",
+            notes=f"Zernike extraction ({name})",
+        )
+        _, mem_rep = metrics_mod.measure_memory(
+            lambda f=fn: [f(im) for im in img_list],
+            static_bytes=static_bytes,
+        )
+        outputs_by_mode[name] = feats
+        summary[name] = {
+            "mean_ms_per_image": lat_rep.mean_ms_per_image,
+            "ops_per_image": ops_rep.ops_per_image,
+            "total_ops": ops_rep.total_ops,
+            "lut_bytes": static_bytes,
+            "total_peak_mb": mem_rep.total_peak_mb,
+            "timing_metadata": lat_rep.timing_metadata.to_dict(),
+        }
+
+    max_diff_basis = max(
+        abs(a - b)
+        for vec_a, vec_b in zip(
+            outputs_by_mode["direct"], outputs_by_mode["basis_lut"], strict=True
+        )
+        for a, b in zip(vec_a, vec_b, strict=True)
+    )
+    max_diff_radial = max(
+        abs(a - b)
+        for vec_a, vec_b in zip(
+            outputs_by_mode["direct"], outputs_by_mode["radial_lut"], strict=True
+        )
+        for a, b in zip(vec_a, vec_b, strict=True)
+    )
+    summary["consistency"] = {
+        "max_abs_diff_basis_vs_direct": max_diff_basis,
+        "max_abs_diff_radial_vs_direct": max_diff_radial,
+    }
+    return summary
+
+
+def _unpack_samples_or_pair(payload: Any) -> tuple[list[Any], list[Any]]:
+    """Unpack either a ``(images, labels)`` pair or a sequence of ``DatasetSample``."""
+    if (
+        isinstance(payload, Sequence)
+        and not isinstance(payload, (str, bytes))
+        and len(payload) == 2
+        and not (hasattr(payload[0], "image") and hasattr(payload[0], "label"))
+    ):
+        imgs, lbls = payload[0], payload[1]
+        img_list = list(imgs)
+        lbl_list = lbls.tolist() if hasattr(lbls, "tolist") else list(lbls)
+        return img_list, lbl_list
+
+    samples = list(payload)
+    if samples and all(hasattr(s, "image") and hasattr(s, "label") for s in samples):
+        return [s.image for s in samples], [s.label for s in samples]
+    raise ValueError(
+        "Expected (images, labels) pair or non-empty sequence of DatasetSample objects."
+    )
+
+
+def evaluate_zernike_baseline(
+    model: ZernikeMomentsClassifier,
+    test_images: Sequence[Any],
+    test_labels: Iterable[Any],
+    *,
+    dataset_name: str = "synthetic",
+    labels: Iterable[Any] | None = None,
+    resolution_splits: Mapping[tuple[int, int], Any] | None = None,
+    robustness_splits: Mapping[str, Mapping[Any, Any]] | None = None,
+    warmup: int = 1,
+    repeats: int = 1,
+    confidence: float = 0.95,
+    n_resamples: int = 1000,
+    seed: int = 42,
+) -> Any:
+    """Evaluate a fitted ZernikeMomentsClassifier using the shared 13-metric harness."""
+    metrics_mod = _load_metrics_module()
+    test_img_list = list(test_images)
+    test_lbl_list = (
+        test_labels.tolist() if hasattr(test_labels, "tolist") else list(test_labels)
+    )
+    if not test_img_list:
+        raise ValueError("test_images must not be empty.")
+    if len(test_img_list) != len(test_lbl_list):
+        raise ValueError(
+            "test_images/test_labels length mismatch: "
+            f"{len(test_img_list)} != {len(test_lbl_list)}."
+        )
+
+    y_pred, latency_rep = metrics_mod.measure_latency(
+        model.predict_one,
+        test_img_list,
+        warmup=warmup,
+        repeats=repeats,
+        confidence=confidence,
+        seed=seed,
+    )
+    _, complexity_rep = metrics_mod.measure_ops(
+        lambda img, counter: model.predict_one(img, op_counter=counter),
+        test_img_list,
+        big_o="O(M * H * W)",
+        notes=(
+            f"M2 Zernike Moments (max_order={model.config.max_order}, "
+            f"lut={model.config.lut_mode})"
+        ),
+    )
+    _, memory_rep = metrics_mod.measure_memory(
+        lambda: model.predict(test_img_list),
+        static_bytes=model.estimate_static_bytes(),
+    )
+
+    res_scalability = None
+    if resolution_splits:
+        res_points: list[Any] = []
+        for (height, width), res_payload in resolution_splits.items():
+            res_img_list, res_lbl_list = _unpack_samples_or_pair(res_payload)
+            res_pred, res_lat = metrics_mod.measure_latency(
+                model.predict_one,
+                res_img_list,
+                warmup=0,
+                repeats=1,
+                confidence=confidence,
+                seed=seed,
+            )
+            _, res_ops = metrics_mod.measure_ops(
+                lambda img, counter: model.predict_one(img, op_counter=counter),
+                res_img_list,
+                big_o="O(M * H * W)",
+            )
+            _, res_mem = metrics_mod.measure_memory(
+                lambda imgs=res_img_list: model.predict(imgs),
+                static_bytes=model.estimate_static_bytes(),
+            )
+            cls_rep = metrics_mod.compute_classification_metrics(
+                res_lbl_list,
+                res_pred,
+                labels=labels,
+                reject_label=model.config.reject_label,
+            )
+            res_points.append(
+                metrics_mod.ResolutionPoint(
+                    height=height,
+                    width=width,
+                    pixel_count=height * width,
+                    accuracy=cls_rep.accuracy,
+                    macro_f1=cls_rep.macro_f1,
+                    rejection_rate=cls_rep.rejection_rate,
+                    mean_ms_per_image=res_lat.mean_ms_per_image,
+                    ops_per_image=res_ops.ops_per_image,
+                    total_peak_mb=res_mem.total_peak_mb,
+                )
+            )
+        res_scalability = metrics_mod.evaluate_resolution_scalability(
+            res_points,
+            timing_metadata=latency_rep.timing_metadata,
+        )
+
+    rob_curves: dict[str, Any] = {}
+    if robustness_splits:
+        for pert, level_map in robustness_splits.items():
+            level_preds: dict[Any, tuple[list[Any], list[Any]]] = {}
+            for lvl, lvl_payload in level_map.items():
+                lvl_img_list, lvl_lbl_list = _unpack_samples_or_pair(lvl_payload)
+                lvl_pred = model.predict(lvl_img_list)
+                level_preds[lvl] = (lvl_lbl_list, lvl_pred)
+            rob_curves[pert] = metrics_mod.evaluate_robustness_curve(
+                pert,
+                level_preds,
+                labels=labels,
+                reject_label=model.config.reject_label,
+                confidence=confidence,
+                n_resamples=n_resamples,
+                seed=seed,
+            )
+
+    return metrics_mod.build_evaluation_report(
+        method_id="M2_ZERNIKE",
+        dataset_name=dataset_name,
+        y_true=test_lbl_list,
+        y_pred=y_pred,
+        labels=labels,
+        reject_label=model.config.reject_label,
+        latency=latency_rep,
+        complexity=complexity_rep,
+        memory=memory_rep,
+        resolution_scalability=res_scalability,
+        robustness_curves=rob_curves,
+        confidence=confidence,
+        n_resamples=n_resamples,
+        seed=seed,
+    )
+
+
+def _get_bundle_field(bundle: Any, name: str, default: Any = None) -> Any:
+    if isinstance(bundle, Mapping):
+        return bundle.get(name, default)
+    return getattr(bundle, name, default)
+
+
+def evaluate_dataset_split(
+    split_bundle: Any,
+    config: ZernikeClassifierConfig | None = None,
+    *,
+    resolution_splits: Mapping[tuple[int, int], Any] | None = None,
+    robustness_splits: Mapping[str, Mapping[Any, Any]] | None = None,
+    warmup: int = 1,
+    repeats: int = 1,
+    confidence: float = 0.95,
+    n_resamples: int = 1000,
+    seed: int = 42,
+) -> tuple[ZernikeMomentsClassifier, Any]:
+    """Fit and evaluate M2 Zernike Moments on a ``DatasetSplit`` or split bundle."""
+    if hasattr(split_bundle, "get_images_and_labels"):
+        train_images, train_labels = split_bundle.get_images_and_labels("train")
+        test_images, test_labels = split_bundle.get_images_and_labels("test")
+        dataset_name = getattr(split_bundle, "dataset_name", "synthetic")
+        labels = getattr(split_bundle, "labels", None)
+    else:
+        train_images = _get_bundle_field(split_bundle, "train_images")
+        train_labels = _get_bundle_field(split_bundle, "train_labels")
+        test_images = _get_bundle_field(split_bundle, "test_images")
+        test_labels = _get_bundle_field(split_bundle, "test_labels")
+        dataset_name = _get_bundle_field(split_bundle, "dataset_name", "synthetic")
+        labels = _get_bundle_field(split_bundle, "labels")
+        if (
+            train_images is None
+            or train_labels is None
+            or test_images is None
+            or test_labels is None
+        ):
+            raise ValueError(
+                "split_bundle must provide train_images, train_labels, "
+                "test_images, and test_labels."
+            )
+
+    res_splits = (
+        resolution_splits
+        if resolution_splits is not None
+        else _get_bundle_field(split_bundle, "resolution_splits")
+    )
+    rob_splits = (
+        robustness_splits
+        if robustness_splits is not None
+        else _get_bundle_field(split_bundle, "robustness_splits")
+    )
+
+    classifier = ZernikeMomentsClassifier(config=config).fit(train_images, train_labels)
+    report = evaluate_zernike_baseline(
+        classifier,
+        test_images,
+        test_labels,
+        dataset_name=dataset_name,
+        labels=labels,
+        resolution_splits=res_splits,
+        robustness_splits=rob_splits,
+        warmup=warmup,
+        repeats=repeats,
+        confidence=confidence,
+        n_resamples=n_resamples,
+        seed=seed,
+    )
+    return classifier, report
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run a quick M2 Zernike Moments baseline benchmark on synthetic dataset splits."""
+    parser = argparse.ArgumentParser(
+        description="Evaluate M2 Zernike Moments (LUT-ready) baseline on synthetic shapes."
+    )
+    parser.add_argument("--samples-per-class", type=int, default=8)
+    parser.add_argument("--height", type=int, default=64)
+    parser.add_argument("--width", type=int, default=64)
+    parser.add_argument("--max-order", type=int, default=8)
+    parser.add_argument(
+        "--lut-mode",
+        choices=("basis", "radial", "none"),
+        default="basis",
+    )
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--classifier",
+        choices=("knn", "nearest_centroid"),
+        default="knn",
+    )
+    parser.add_argument("--k-neighbors", type=int, default=3)
+    args = parser.parse_args(argv)
+
+    ds_mod = _load_dataset_prep_module()
+    samples = ds_mod.generate_synthetic_dataset(
+        samples_per_class=args.samples_per_class,
+        resolution=(args.height, args.width),
+        grayscale=False,
+        seed=args.seed,
+    )
+    split = ds_mod.stratified_split(samples, seed=args.seed, dataset_name="synthetic")
+    cfg = ZernikeClassifierConfig(
+        max_order=args.max_order,
+        lut_mode=args.lut_mode,
+        classifier_type=args.classifier,
+        k_neighbors=args.k_neighbors,
+    )
+    clf, report = evaluate_dataset_split(
+        split,
+        config=cfg,
+        warmup=1,
+        repeats=1,
+        n_resamples=100,
+        seed=args.seed,
+    )
+    summary = {
+        "method_id": report.method_id,
+        "dataset_name": report.dataset_name,
+        "lut_mode": cfg.lut_mode,
+        "lut_nbytes": clf.lut_nbytes(),
+        "accuracy": report.classification.accuracy,
+        "macro_f1": report.classification.macro_f1,
+        "mean_ms_per_image": report.latency.mean_ms_per_image,
+        "ops_per_image": report.complexity.ops_per_image,
+        "is_embedded_timing": report.timing_metadata.is_embedded_timing,
+    }
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
