@@ -526,3 +526,242 @@ def test_cli_synthetic_and_manifest_output(tmp_path: Path, capsys: Any) -> None:
     assert output["num_classes"] == 9
     assert output["resolution"] == [24, 24]
     assert sum(output["split_sizes"].values()) == 27
+
+
+def _border_pixels(image: Any) -> list[int]:
+    """Extract all perimeter pixel values from a 2D grayscale uint8 image."""
+    h, w = int(image.shape[0]), int(image.shape[1])
+    rows = image.tolist()
+    border: list[int] = list(rows[0])
+    if h > 1:
+        border.extend(rows[-1])
+    for r in range(1, h - 1):
+        border.append(rows[r][0])
+        if w > 1:
+            border.append(rows[r][-1])
+    return border
+
+
+def test_synthetic_shapes_never_clip_frame_borders() -> None:
+    # Direct max size_ratio=0.49 at 45 deg across all 9 geometric classes
+    for shape_name in ds.GEOMETRIC_SHAPE_CLASSES:
+        img = ds.render_geometric_shape(
+            shape_name,
+            resolution=(48, 48),
+            size_ratio=0.49,
+            rotation_deg=45.0,
+            color=230,
+            background=20,
+            grayscale=True,
+        )
+        assert all(px == 20 for px in _border_pixels(img)), f"{shape_name} clipped border"
+
+    # Default generate_synthetic_dataset jitter/size across seeds including known square stress
+    for seed in (0, 14, 21, 22, 32):
+        samples = ds.generate_synthetic_dataset(
+            samples_per_class=3,
+            classes=("square", "rectangle", "star", "triangle"),
+            resolution=(48, 48),
+            grayscale=True,
+            vary_color=False,
+            seed=seed,
+        )
+        for sample in samples:
+            assert all(px == 20 for px in _border_pixels(sample.image)), (
+                f"{sample.class_name} (seed={seed}) clipped frame border"
+            )
+
+
+def test_stratified_split_non_contiguous_labels_and_small_counts(tmp_path: Path) -> None:
+    samples = ds.generate_synthetic_dataset(
+        samples_per_class=4,
+        resolution=(24, 24),
+        grayscale=True,
+        seed=42,
+    )
+    subset = [s for s in samples if s.class_name in {"square", "star"}]
+    expected_labels = sorted({s.label for s in subset})
+    assert expected_labels == [1, 6]
+
+    sub_split = ds.stratified_split(subset, seed=42)
+    assert sub_split.labels == [1, 6]
+    assert sub_split.class_names == ("square", "star")
+
+    _, y_test = sub_split.get_images_and_labels("test")
+    report = metrics.compute_classification_metrics(y_test, y_test, labels=sub_split.labels)
+    assert report.accuracy == pytest.approx(1.0)
+    assert report.macro_f1 == pytest.approx(1.0)
+    assert set(report.per_class.keys()) == {1, 6}
+    assert all(m.support > 0 for m in report.per_class.values())
+
+    manifest_path = ds.save_split_manifest(sub_split, output_path=tmp_path / "subset.json")
+    restored = ds.apply_split_manifest(subset, ds.load_split_manifest(manifest_path))
+    assert restored.labels == [1, 6]
+
+    # Small class counts (1, 2, 3) split safely with exact sample conservation
+    for n_per_class in (1, 2, 3):
+        tiny = ds.generate_synthetic_dataset(
+            samples_per_class=n_per_class,
+            classes=("circle", "square"),
+            resolution=(16, 16),
+            grayscale=True,
+            seed=3,
+        )
+        tiny_split = ds.stratified_split(tiny, seed=3)
+        assert len(tiny_split.all_samples) == 2 * n_per_class
+
+
+def test_apply_perturbation_from_severity_and_illumination_validation() -> None:
+    sample = ds.generate_synthetic_dataset(
+        samples_per_class=1,
+        classes=("rectangle",),
+        resolution=(36, 36),
+        grayscale=True,
+        vary_color=False,
+        seed=5,
+    )[0]
+    img = sample.image
+
+    non_zero_severities: dict[str, float | int] = {
+        "rotation": 30.0,
+        "noise": 0.12,
+        "illumination": 0.6,
+        "partial_occlusion": 0.20,
+        "motion_blur": 5,
+    }
+    for ptype, sev in non_zero_severities.items():
+        zero_sev: float | int = 0 if ptype == "motion_blur" else 0.0
+        zero_out = ds.apply_perturbation(
+            img, ds.PerturbationConfig(perturbation_type=ptype, severity=zero_sev, seed=42)
+        )
+        assert ds.images_equal(zero_out, img), f"{ptype} severity=0 did not preserve image"
+
+        pert_out = ds.apply_perturbation(
+            img, ds.PerturbationConfig(perturbation_type=ptype, severity=sev, seed=42)
+        )
+        assert tuple(pert_out.shape) == tuple(img.shape)
+        assert str(pert_out.dtype) == "uint8"
+        assert ds.image_mean_abs_diff(pert_out, img) > 0.5, f"{ptype} severity={sev} was a no-op"
+
+    # Illumination severity mapping in apply_perturbation must match build_perturbation_sweep
+    sweep = ds.build_perturbation_sweep([sample], "illumination", levels=[0.6], seed=42)
+    direct = ds.apply_perturbation(
+        img, ds.PerturbationConfig(perturbation_type="illumination", severity=0.6, seed=42)
+    )
+    assert ds.images_equal(direct, sweep[0.6][0].image)
+
+    with pytest.raises(ValueError, match="gradient_angle_deg"):
+        ds.apply_illumination(
+            img, alpha=1.0, beta=0.0, gradient=0.3, gradient_angle_deg=float("nan")
+        )
+
+    row_img = ds.as_uint8_image([[100, 100, 100, 100, 100, 100]])
+    row_grad = ds.apply_illumination(
+        row_img, alpha=1.0, beta=0.0, gradient=0.5, gradient_angle_deg=90.0
+    )
+    assert tuple(row_grad.shape) == (1, 6)
+    assert str(row_grad.dtype) == "uint8"
+    assert ds.images_equal(row_grad, row_img)
+
+
+def test_partial_occlusion_anchors_to_foreground_on_non_zero_bg() -> None:
+    for shape_name in ("circle", "triangle", "star"):
+        img = ds.render_geometric_shape(
+            shape_name,
+            resolution=(48, 48),
+            size_ratio=0.22,
+            color=230,
+            background=20,
+            grayscale=True,
+        )
+        orig_rows = img.tolist()
+        fg_coords = [
+            (r, c)
+            for r in range(48)
+            for c in range(48)
+            if orig_rows[r][c] == 230
+        ]
+        assert fg_coords
+
+        for seed in range(10):
+            occ = ds.apply_partial_occlusion(img, fraction=0.05, seed=seed, fill_value=0)
+            occ_rows = occ.tolist()
+            assert any(occ_rows[r][c] == 0 for r, c in fg_coords), (
+                f"Occlusion missed {shape_name} foreground on seed={seed}"
+            )
+
+
+def test_gif_loading_writable_and_wrapper_directory_layouts(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    # 2-level zip wrapper directory (archive_root/output/Class_*.png)
+    nested_root = tmp_path / "mendeley_nested"
+    for cls_name, shape_name in (("Circle", "circle"), ("Square", "square")):
+        for idx in range(2):
+            img = ds.render_geometric_shape(shape_name, resolution=(24, 24), grayscale=False)
+            ds.save_image(img, nested_root / "archive_root" / "output" / f"{cls_name}_{idx}.png")
+    nested_samples = ds.load_mendeley_shapes(nested_root, resolution=(24, 24))
+    assert sorted({s.class_name for s in nested_samples}) == ["circle", "square"]
+
+    # Single-class subdirectory with numeric filenames must keep folder name as class
+    single_root = tmp_path / "mendeley_single"
+    for idx in range(3):
+        img = ds.render_geometric_shape("circle", resolution=(24, 24), grayscale=True)
+        ds.save_image(img, single_root / "circle" / f"{idx:03d}.png")
+    single_samples = ds.load_mendeley_shapes(single_root, resolution=(24, 24), grayscale=True)
+    assert {s.class_name for s in single_samples} == {"circle"}
+
+    # GIF loading via Pillow (both NumPy writable path and stdlib fallback when np is None)
+    if ds.PILImage is not None:
+        gif_dir = tmp_path / "mpeg7_gif"
+        gif_dir.mkdir()
+        gif_path = gif_dir / "apple-1.gif"
+        ds.PILImage.new("L", (24, 24), 180).save(gif_path)
+
+        loaded = ds.load_image(gif_path, grayscale=True)
+        assert tuple(loaded.shape) == (24, 24)
+        assert str(loaded.dtype) == "uint8"
+        if ds.np is not None and isinstance(loaded, ds.np.ndarray):
+            assert loaded.flags.writeable
+
+        monkeypatch.setattr(ds, "np", None)
+        loaded_no_np = ds.load_image(gif_path, grayscale=True)
+        assert isinstance(loaded_no_np, ds.Uint8Image)
+        assert tuple(loaded_no_np.shape) == (24, 24)
+        assert str(loaded_no_np.dtype) == "uint8"
+        assert loaded_no_np[0, 0] == 180
+
+
+def test_global_rng_state_invariance() -> None:
+    random.seed(98765)
+    py_before = random.getstate()
+    np_before = None
+    if ds.np is not None:
+        ds.np.random.seed(98765)
+        np_before = ds.np.random.get_state()
+
+    samples = ds.generate_synthetic_dataset(
+        samples_per_class=3,
+        classes=("circle", "square"),
+        resolution=(24, 24),
+        grayscale=True,
+        seed=42,
+    )
+    split = ds.stratified_split(samples, seed=42)
+    img = samples[0].image
+    _ = ds.apply_rotation(img, 30.0)
+    _ = ds.apply_noise(img, 0.1, mode="gaussian", seed=42)
+    _ = ds.apply_noise(img, 0.1, mode="salt_pepper", seed=42)
+    _ = ds.apply_illumination(img, alpha=0.8, beta=10.0, gradient=0.3)
+    _ = ds.apply_partial_occlusion(img, 0.2, seed=42)
+    _ = ds.apply_motion_blur(img, 3, angle_deg=30.0)
+    for ptype in ds.PERTURBATION_TYPES:
+        levels: list[float | int] = [0, 3] if ptype == "motion_blur" else [0.0, 0.2]
+        _ = ds.build_perturbation_sweep(split.test, ptype, levels=levels, seed=42)
+
+    assert random.getstate() == py_before
+    if ds.np is not None and np_before is not None:
+        np_after = ds.np.random.get_state()
+        assert ds.np.array_equal(np_before[1], np_after[1])
+        assert np_before[2:] == np_after[2:]
