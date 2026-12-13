@@ -399,6 +399,7 @@ class DatasetSplit:
     val: list[DatasetSample]
     test: list[DatasetSample]
     ratios: tuple[float, float, float] = (0.7, 0.15, 0.15)
+    label_ids: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         if not self.dataset_name:
@@ -406,11 +407,26 @@ class DatasetSplit:
         if not self.class_names:
             raise ValueError("class_names must not be empty.")
         self.verify_no_leakage()
+        if self.label_ids is None:
+            observed = sorted({s.label for s in self.all_samples})
+            default_ids = tuple(range(len(self.class_names)))
+            if observed and not set(observed).issubset(default_ids):
+                self.label_ids = tuple(observed)
+            else:
+                self.label_ids = default_ids
+        else:
+            normalized_ids = tuple(int(lbl) for lbl in self.label_ids)
+            if not normalized_ids:
+                raise ValueError("label_ids must not be empty when explicitly provided.")
+            if len(set(normalized_ids)) != len(normalized_ids):
+                raise ValueError(f"label_ids must not contain duplicates, got {normalized_ids}.")
+            self.label_ids = normalized_ids
 
     @property
     def labels(self) -> list[int]:
-        """Ordered integer class labels ``0 .. len(class_names) - 1``."""
-        return list(range(len(self.class_names)))
+        """Ordered integer class labels corresponding to ``class_names``."""
+        assert self.label_ids is not None
+        return list(self.label_ids)
 
     @property
     def all_samples(self) -> list[DatasetSample]:
@@ -466,6 +482,7 @@ class DatasetSplit:
             "dataset_name": self.dataset_name,
             "seed": self.seed,
             "class_names": list(self.class_names),
+            "label_ids": list(self.labels),
             "ratios": [float(r) for r in self.ratios],
             "split_sizes": self.split_sizes,
             "splits": {
@@ -547,12 +564,8 @@ def stratified_split(
         label_to_name[sample.label] = sample.class_name
         by_label.setdefault(sample.label, []).append(sample)
 
-    sorted_labels = sorted(by_label)
-    expected_labels = list(range(len(sorted_labels)))
-    if sorted_labels != expected_labels:
-        class_names = tuple(label_to_name[lbl] for lbl in sorted_labels)
-    else:
-        class_names = tuple(label_to_name[lbl] for lbl in expected_labels)
+    sorted_labels = tuple(sorted(by_label))
+    class_names = tuple(label_to_name[lbl] for lbl in sorted_labels)
 
     rng = random.Random(seed)
     train_samples: list[DatasetSample] = []
@@ -580,6 +593,7 @@ def stratified_split(
         val=val_samples,
         test=test_samples,
         ratios=ratios,
+        label_ids=sorted_labels,
     )
 
 
@@ -655,6 +669,8 @@ def apply_split_manifest(
     ratios_raw = manifest["ratios"]
     if len(ratios_raw) != 3:
         raise ValueError(f"Manifest ratios must contain 3 values, got {ratios_raw!r}.")
+    label_ids_raw = manifest.get("label_ids")
+    label_ids = tuple(int(v) for v in label_ids_raw) if label_ids_raw is not None else None
     return DatasetSplit(
         dataset_name=str(manifest["dataset_name"]),
         seed=int(manifest["seed"]),
@@ -663,6 +679,7 @@ def apply_split_manifest(
         val=rebuilt["val"],
         test=rebuilt["test"],
         ratios=(float(ratios_raw[0]), float(ratios_raw[1]), float(ratios_raw[2])),
+        label_ids=label_ids,
     )
 
 
@@ -867,6 +884,16 @@ def to_rgb(image: ImageArray) -> ImageArray:
     return _image_from_buffer(out, (height, width, 3))
 
 
+def _pil_to_image(pil_img: Any, grayscale: bool) -> ImageArray:
+    """Convert an open Pillow Image into a writable uint8 ndarray or Uint8Image."""
+    converted = pil_img.convert("L" if grayscale else "RGB")
+    if np is not None:
+        return as_uint8_image(np.array(converted, dtype=np.uint8, copy=True))
+    width, height = converted.size
+    shape: tuple[int, ...] = (height, width) if grayscale else (height, width, 3)
+    return _image_from_buffer(converted.tobytes(), shape)
+
+
 def load_image(path: Path | str, grayscale: bool = False) -> ImageArray:
     """Load an image file into a uint8 grayscale ``(H, W)`` or RGB ``(H, W, 3)`` array."""
     file_path = Path(path)
@@ -876,8 +903,7 @@ def load_image(path: Path | str, grayscale: bool = False) -> ImageArray:
     suffix = file_path.suffix.lower()
     if suffix == ".gif" and PILImage is not None:
         with PILImage.open(file_path) as pil_img:
-            converted = pil_img.convert("L" if grayscale else "RGB")
-            return as_uint8_image(np.asarray(converted) if np is not None else converted)
+            return _pil_to_image(pil_img, grayscale=grayscale)
 
     if cv2 is not None and np is not None:
         flag = cv2.IMREAD_GRAYSCALE if grayscale else cv2.IMREAD_COLOR
@@ -889,12 +915,7 @@ def load_image(path: Path | str, grayscale: bool = False) -> ImageArray:
 
     if PILImage is not None:
         with PILImage.open(file_path) as pil_img:
-            converted = pil_img.convert("L" if grayscale else "RGB")
-            if np is not None:
-                return as_uint8_image(np.asarray(converted, dtype=np.uint8))
-            width, height = converted.size
-            shape = (height, width) if grayscale else (height, width, 3)
-            return _image_from_buffer(converted.tobytes(), shape)
+            return _pil_to_image(pil_img, grayscale=grayscale)
 
     raw_bytes = file_path.read_bytes()
     if suffix == ".png" or raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -1040,8 +1061,20 @@ def _list_image_files(root: Path) -> list[Path]:
     return files
 
 
+_GENERIC_WRAPPER_DIR_NAMES: frozenset[str] = frozenset(
+    {"output", "images", "imgs", "data", "dataset", "shapes", "original", "gif", "png", "all"}
+)
+
+
+def _extract_stem_alpha_prefix(stem: str) -> str:
+    """Extract a normalized alphabetic class-like prefix from a flat image filename stem."""
+    cleaned = re.sub(r"[-_]\d+$", "", stem)
+    prefix = re.split(r"[_-]", cleaned, maxsplit=1)[0].strip().lower()
+    return prefix if any(ch.isalpha() for ch in prefix) else ""
+
+
 def _unwrap_single_wrapper_dir(root: Path) -> Path:
-    """Descend through a single non-class wrapper directory (e.g., ``output/``) if present."""
+    """Descend through non-class wrapper directories (e.g., ``archive/output/``) if present."""
     current = root
     while True:
         direct_images = [
@@ -1060,10 +1093,23 @@ def _unwrap_single_wrapper_dir(root: Path) -> Path:
                 for p in child.iterdir()
                 if p.is_file() and p.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS
             ]
-            # Unwrap if the single child either contains multiple class subdirs or flat images
-            if len(child_subdirs) > 1 or child_images:
+            # Unwrap pure container directories (handles 1-level, 2-level, or deeper zip roots)
+            if not child_images and child_subdirs:
                 current = child
                 continue
+            # Unwrap flat-image folders only when files encode multiple classes or live under
+            # a known generic wrapper name, preserving single-class directories like ``circle/``.
+            if child_images and not child_subdirs:
+                alpha_prefixes = {
+                    pref
+                    for pref in (_extract_stem_alpha_prefix(p.stem) for p in child_images)
+                    if pref
+                }
+                if len(alpha_prefixes) >= 2 or (
+                    alpha_prefixes and child.name.strip().lower() in _GENERIC_WRAPPER_DIR_NAMES
+                ):
+                    current = child
+                    continue
         break
     return current
 
@@ -1386,6 +1432,15 @@ def _point_in_polygon_scalar(
     return inside
 
 
+def _shape_circumradius_factor(shape_key: str) -> float:
+    """Return ratio of true shape circumradius (corner reach) to nominal ``radius``."""
+    if shape_key == "square":
+        return math.hypot(0.85, 0.85)
+    if shape_key == "rectangle":
+        return math.hypot(1.0, 0.52)
+    return 1.0
+
+
 def render_geometric_shape(
     shape_name: str,
     resolution: tuple[int, int] = DEFAULT_RESOLUTION,
@@ -1406,10 +1461,18 @@ def render_geometric_shape(
     if not (0.05 <= size_ratio <= 0.49):
         raise ValueError(f"size_ratio must be in [0.05, 0.49], got {size_ratio}.")
 
-    radius = max(2.0, size_ratio * min(height, width))
     dy_frac, dx_frac = float(center_offset[0]), float(center_offset[1])
     cy = (height - 1) / 2.0 + dy_frac * height
     cx = (width - 1) / 2.0 + dx_frac * width
+
+    circum_factor = _shape_circumradius_factor(shape_key)
+    raw_radius = max(2.0, size_ratio * min(height, width))
+    dist_to_border = min(cy, (height - 1.0) - cy, cx, (width - 1.0) - cx)
+    max_safe_circum = dist_to_border - 0.5
+    if max_safe_circum > 0.0:
+        radius = min(raw_radius, max_safe_circum / circum_factor)
+    else:
+        radius = raw_radius
 
     rad = math.radians(-rotation_deg)
     cos_a = math.cos(rad)
@@ -1558,9 +1621,12 @@ def generate_synthetic_dataset(
             size_ratio = rng.uniform(size_range[0], size_range[1])
             rotation_deg = rng.uniform(rotation_range[0], rotation_range[1])
 
-            radius_px = size_ratio * min(height, width)
-            max_dy = max(0.0, min(position_jitter, 0.5 - (radius_px / height) - 0.05))
-            max_dx = max(0.0, min(position_jitter, 0.5 - (radius_px / width) - 0.05))
+            radius_px = max(2.0, size_ratio * min(height, width))
+            circum_px = radius_px * _shape_circumradius_factor(cls_name)
+            max_dy_px = max(0.0, (height - 1.0) / 2.0 - circum_px - 1.0)
+            max_dx_px = max(0.0, (width - 1.0) / 2.0 - circum_px - 1.0)
+            max_dy = min(position_jitter, max_dy_px / height)
+            max_dx = min(position_jitter, max_dx_px / width)
             dy_frac = rng.uniform(-max_dy, max_dy) if max_dy > 0.0 else 0.0
             dx_frac = rng.uniform(-max_dx, max_dx) if max_dx > 0.0 else 0.0
 
@@ -1862,8 +1928,11 @@ def apply_illumination(
     a = float(alpha)
     b = float(beta)
     g = float(gradient)
-    if not (math.isfinite(a) and math.isfinite(b) and math.isfinite(g)):
-        raise ValueError("alpha, beta, and gradient must be finite numbers.")
+    g_angle = float(gradient_angle_deg)
+    if not (math.isfinite(a) and math.isfinite(b) and math.isfinite(g) and math.isfinite(g_angle)):
+        raise ValueError(
+            "alpha, beta, gradient, and gradient_angle_deg must be finite numbers."
+        )
     if a < 0.0:
         raise ValueError(f"alpha (contrast gain) must be >= 0, got {alpha!r}.")
     if a == 1.0 and b == 0.0 and g == 0.0:
@@ -1871,20 +1940,29 @@ def apply_illumination(
 
     height, width = int(arr.shape[0]), int(arr.shape[1])
     amp = g * 127.5 if abs(g) <= 1.0 else g
-    rad = math.radians(float(gradient_angle_deg))
+    rad = math.radians(g_angle)
     cos_g = math.cos(rad)
     sin_g = math.sin(rad)
 
     if np is not None and isinstance(arr, np.ndarray):
         out = arr.astype(np.float64) * a + b
         if g != 0.0:
-            yn = np.linspace(-1.0, 1.0, height, dtype=np.float64)[:, np.newaxis]
-            xn = np.linspace(-1.0, 1.0, width, dtype=np.float64)[np.newaxis, :]
+            yn = (
+                np.zeros((1, 1), dtype=np.float64)
+                if height == 1
+                else np.linspace(-1.0, 1.0, height, dtype=np.float64)[:, np.newaxis]
+            )
+            xn = (
+                np.zeros((1, 1), dtype=np.float64)
+                if width == 1
+                else np.linspace(-1.0, 1.0, width, dtype=np.float64)[np.newaxis, :]
+            )
             proj = xn * cos_g + yn * sin_g
             max_abs = float(np.max(np.abs(proj)))
-            if max_abs > 0.0:
-                proj = proj / max_abs
-            grad_field = proj * amp
+            if max_abs > 1e-12:
+                grad_field = (proj / max_abs) * amp
+            else:
+                grad_field = np.zeros_like(proj)
             if arr.ndim == 3:
                 out = out + grad_field[:, :, np.newaxis]
             else:
@@ -1894,16 +1972,15 @@ def apply_illumination(
     buf, shape = _image_to_buffer(arr)
     channels = 1 if len(shape) == 2 else 3
     out_buf = bytearray(len(buf))
-    max_proj = abs(cos_g) + abs(sin_g)
-    if max_proj == 0.0:
-        max_proj = 1.0
+    max_proj = (abs(cos_g) if width > 1 else 0.0) + (abs(sin_g) if height > 1 else 0.0)
+    use_grad = g != 0.0 and max_proj > 1e-12
 
     dst = 0
     for y in range(height):
         yn = 0.0 if height == 1 else (2.0 * y / (height - 1) - 1.0)
         for x in range(width):
             xn = 0.0 if width == 1 else (2.0 * x / (width - 1) - 1.0)
-            g_shift = ((xn * cos_g + yn * sin_g) / max_proj) * amp if g != 0.0 else 0.0
+            g_shift = ((xn * cos_g + yn * sin_g) / max_proj) * amp if use_grad else 0.0
             for _ in range(channels):
                 out_buf[dst] = _clamp_u8(buf[dst] * a + b + g_shift)
                 dst += 1
@@ -1938,67 +2015,150 @@ def apply_partial_occlusion(
     occ_h = max(1, min(height, int(round(height * side_scale))))
     occ_w = max(1, min(width, int(round(width * side_scale))))
 
-    # Locate active pixels distinct from fill_value so occlusion measurably hits content
+    # Estimate background intensity from border pixels so occlusion reliably overlaps
+    # foreground content even when background != fill_value (e.g., synthetic dark-gray bg).
     if np is not None and isinstance(arr, np.ndarray):
+        if height == 1 or width == 1:
+            border_pixels = arr.reshape(-1) if is_gray else arr.reshape(-1, 3)
+        elif is_gray:
+            border_pixels = np.concatenate(
+                [arr[0, :], arr[-1, :], arr[1:-1, 0], arr[1:-1, -1]]
+            )
+        else:
+            border_pixels = np.concatenate(
+                [arr[0, :, :], arr[-1, :, :], arr[1:-1, 0, :], arr[1:-1, -1, :]],
+                axis=0,
+            )
+
+        arr_i16 = arr.astype(np.int16)
         if is_gray:
-            active_ys, active_xs = np.nonzero(arr != int(fill))
+            bg_med = int(round(float(np.median(border_pixels))))
+            diff = np.abs(arr_i16 - bg_med)
+            not_fill = arr != int(fill)
         else:
+            bg_med_rgb = np.rint(np.median(border_pixels, axis=0)).astype(np.int16).reshape(
+                (1, 1, 3)
+            )
+            diff = np.max(np.abs(arr_i16 - bg_med_rgb), axis=2)
             fill_rgb = np.array(fill, dtype=np.uint8).reshape((1, 1, 3))
-            active_ys, active_xs = np.nonzero(np.any(arr != fill_rgb, axis=2))
-        if active_ys.size > 0:
-            min_y, max_y = int(active_ys.min()), int(active_ys.max())
-            min_x, max_x = int(active_xs.min()), int(active_xs.max())
+            not_fill = np.any(arr != fill_rgb, axis=2)
+
+        max_diff = int(diff.max())
+        if max_diff > 0:
+            thresh = max(1, max_diff // 4)
+            fg_mask = diff >= thresh
+            eff_mask = fg_mask & not_fill
+            active_ys, active_xs = np.nonzero(eff_mask if np.any(eff_mask) else fg_mask)
         else:
-            min_y, max_y = 0, height - 1
-            min_x, max_x = 0, width - 1
-    else:
-        buf, _ = _image_to_buffer(arr)
-        min_y, max_y = height, -1
-        min_x, max_x = width, -1
-        channels = 1 if is_gray else 3
-        fill_rgb_t = fill if isinstance(fill, tuple) else (int(fill), int(fill), int(fill))
-        for y in range(height):
-            for x in range(width):
-                idx = (y * width + x) * channels
-                differs = (
-                    buf[idx] != int(fill)
-                    if is_gray
-                    else (
-                        buf[idx] != fill_rgb_t[0]
-                        or buf[idx + 1] != fill_rgb_t[1]
-                        or buf[idx + 2] != fill_rgb_t[2]
-                    )
-                )
-                if differs:
-                    if y < min_y:
-                        min_y = y
-                    if y > max_y:
-                        max_y = y
-                    if x < min_x:
-                        min_x = x
-                    if x > max_x:
-                        max_x = x
-        if max_y < min_y:
-            min_y, max_y = 0, height - 1
-            min_x, max_x = 0, width - 1
+            active_ys, active_xs = np.nonzero(not_fill)
 
-    # Choose top-left corner such that the occluder overlaps the active bounding box
-    y_lo = max(0, min_y - occ_h + 1)
-    y_hi = min(height - occ_h, max_y)
-    x_lo = max(0, min_x - occ_w + 1)
-    x_hi = min(width - occ_w, max_x)
-    y0 = py_rng.randint(y_lo, y_hi) if y_lo <= y_hi else max(0, min(height - occ_h, min_y))
-    x0 = py_rng.randint(x_lo, x_hi) if x_lo <= x_hi else max(0, min(width - occ_w, min_x))
+        if active_ys.size > 0:
+            pick = py_rng.randrange(int(active_ys.size))
+            anchor_y = int(active_ys[pick])
+            anchor_x = int(active_xs[pick])
+            y_lo = max(0, anchor_y - occ_h + 1)
+            y_hi = min(height - occ_h, anchor_y)
+            x_lo = max(0, anchor_x - occ_w + 1)
+            x_hi = min(width - occ_w, anchor_x)
+            y0 = py_rng.randint(y_lo, y_hi)
+            x0 = py_rng.randint(x_lo, x_hi)
+        else:
+            y0 = py_rng.randint(0, height - occ_h)
+            x0 = py_rng.randint(0, width - occ_w)
 
-    if np is not None and isinstance(arr, np.ndarray):
         out = arr.copy()
         out[y0 : y0 + occ_h, x0 : x0 + occ_w] = fill
         return out
 
     buf, shape = _image_to_buffer(arr)
-    out_buf = bytearray(buf)
     channels = 1 if is_gray else 3
     fill_rgb_t = fill if isinstance(fill, tuple) else (int(fill), int(fill), int(fill))
+
+    def _median_int(vals: list[int]) -> int:
+        vals.sort()
+        n = len(vals)
+        mid = n // 2
+        if n % 2 == 1:
+            return vals[mid]
+        return int(round((vals[mid - 1] + vals[mid]) / 2.0))
+
+    border_coords: list[tuple[int, int]] = []
+    for x in range(width):
+        border_coords.append((0, x))
+        if height > 1:
+            border_coords.append((height - 1, x))
+    for y in range(1, height - 1):
+        border_coords.append((y, 0))
+        if width > 1:
+            border_coords.append((y, width - 1))
+
+    if is_gray:
+        bg_med_val = _median_int([buf[y * width + x] for y, x in border_coords])
+        diffs = [abs(v - bg_med_val) for v in buf]
+    else:
+        bg_med_c = tuple(
+            _median_int([buf[(y * width + x) * 3 + ch] for y, x in border_coords])
+            for ch in range(3)
+        )
+        diffs = [
+            max(
+                abs(buf[i] - bg_med_c[0]),
+                abs(buf[i + 1] - bg_med_c[1]),
+                abs(buf[i + 2] - bg_med_c[2]),
+            )
+            for i in range(0, len(buf), 3)
+        ]
+
+    max_diff = max(diffs) if diffs else 0
+    fg_coords: list[tuple[int, int]] = []
+    fg_not_fill_coords: list[tuple[int, int]] = []
+    if max_diff > 0:
+        thresh = max(1, max_diff // 4)
+        for idx, d in enumerate(diffs):
+            if d >= thresh:
+                y, x = divmod(idx, width)
+                fg_coords.append((y, x))
+                base = idx * channels
+                differs_fill = (
+                    buf[base] != int(fill)
+                    if is_gray
+                    else (
+                        buf[base] != fill_rgb_t[0]
+                        or buf[base + 1] != fill_rgb_t[1]
+                        or buf[base + 2] != fill_rgb_t[2]
+                    )
+                )
+                if differs_fill:
+                    fg_not_fill_coords.append((y, x))
+    else:
+        for idx in range(height * width):
+            base = idx * channels
+            differs_fill = (
+                buf[base] != int(fill)
+                if is_gray
+                else (
+                    buf[base] != fill_rgb_t[0]
+                    or buf[base + 1] != fill_rgb_t[1]
+                    or buf[base + 2] != fill_rgb_t[2]
+                )
+            )
+            if differs_fill:
+                fg_not_fill_coords.append(divmod(idx, width))
+
+    candidates = fg_not_fill_coords if fg_not_fill_coords else fg_coords
+    if candidates:
+        anchor_y, anchor_x = candidates[py_rng.randrange(len(candidates))]
+        y_lo = max(0, anchor_y - occ_h + 1)
+        y_hi = min(height - occ_h, anchor_y)
+        x_lo = max(0, anchor_x - occ_w + 1)
+        x_hi = min(width - occ_w, anchor_x)
+        y0 = py_rng.randint(y_lo, y_hi)
+        x0 = py_rng.randint(x_lo, x_hi)
+    else:
+        y0 = py_rng.randint(0, height - occ_h)
+        x0 = py_rng.randint(0, width - occ_w)
+
+    out_buf = bytearray(buf)
     for y in range(y0, y0 + occ_h):
         for x in range(x0, x0 + occ_w):
             idx = (y * width + x) * channels
@@ -2088,6 +2248,27 @@ def apply_motion_blur(
     return _image_from_buffer(out_buf, shape)
 
 
+def _illumination_params_from_severity(
+    severity: float,
+    beta_scale: float = -40.0,
+    gradient_scale: float = 0.4,
+    gradient_angle_deg: float = 0.0,
+) -> dict[str, float]:
+    """Map a non-negative illumination severity level to (alpha, beta, gradient) parameters."""
+    sev = float(severity)
+    if not math.isfinite(sev) or sev < 0.0:
+        raise ValueError(f"illumination severity must be finite and >= 0, got {severity!r}.")
+    alpha = 1.0 if sev == 0.0 else max(0.1, 1.0 - 0.5 * sev)
+    beta = 0.0 if sev == 0.0 else float(beta_scale) * sev
+    gradient = 0.0 if sev == 0.0 else float(gradient_scale) * sev
+    return {
+        "alpha": alpha,
+        "beta": beta,
+        "gradient": gradient,
+        "gradient_angle_deg": float(gradient_angle_deg),
+    }
+
+
 def apply_perturbation(image: ImageArray, config: PerturbationConfig) -> ImageArray:
     """Apply a PerturbationConfig specification to a uint8 image."""
     ptype = config.perturbation_type
@@ -2102,6 +2283,20 @@ def apply_perturbation(image: ImageArray, config: PerturbationConfig) -> ImageAr
         mode = str(params.get("mode", "gaussian"))
         return apply_noise(image, level=level, mode=mode, seed=config.seed)
     if ptype == "illumination":
+        if not any(k in params for k in ("alpha", "beta", "gradient")):
+            defaults = _illumination_params_from_severity(
+                float(config.severity),
+                beta_scale=float(params.get("beta_scale", -40.0)),
+                gradient_scale=float(params.get("gradient_scale", 0.4)),
+                gradient_angle_deg=float(params.get("gradient_angle_deg", 0.0)),
+            )
+            return apply_illumination(
+                image,
+                alpha=defaults["alpha"],
+                beta=defaults["beta"],
+                gradient=defaults["gradient"],
+                gradient_angle_deg=defaults["gradient_angle_deg"],
+            )
         return apply_illumination(
             image,
             alpha=float(params.get("alpha", 1.0)),
@@ -2175,20 +2370,16 @@ def build_perturbation_sweep(
                 )
             elif perturbation == "illumination":
                 sev = float(level)
-                if sev < 0.0:
-                    raise ValueError(f"illumination severity must be >= 0, got {level!r}.")
-                alpha = 1.0 if sev == 0.0 else max(0.1, 1.0 - 0.5 * sev)
-                beta = 0.0 if sev == 0.0 else float(kwargs.get("beta_scale", -40.0)) * sev
-                gradient = 0.0 if sev == 0.0 else float(kwargs.get("gradient_scale", 0.4)) * sev
+                illum_params = _illumination_params_from_severity(
+                    sev,
+                    beta_scale=float(kwargs.get("beta_scale", -40.0)),
+                    gradient_scale=float(kwargs.get("gradient_scale", 0.4)),
+                    gradient_angle_deg=float(kwargs.get("gradient_angle_deg", 0.0)),
+                )
                 cfg = PerturbationConfig(
                     perturbation_type="illumination",
                     severity=sev,
-                    params={
-                        "alpha": alpha,
-                        "beta": beta,
-                        "gradient": gradient,
-                        "gradient_angle_deg": float(kwargs.get("gradient_angle_deg", 0.0)),
-                    },
+                    params=illum_params,
                     seed=item_seed,
                 )
             elif perturbation == "partial_occlusion":
