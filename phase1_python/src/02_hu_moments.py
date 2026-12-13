@@ -8,7 +8,9 @@ or PyTorch tensors via ``.tolist()``.
 
 from __future__ import annotations
 
+import argparse
 import importlib.util
+import json
 import math
 import statistics
 import sys
@@ -19,7 +21,9 @@ from typing import Any
 
 
 def _to_2d_float_grid(image: Any) -> list[list[float]]:
-    """Convert a 2D grayscale or 3D (H, W, C) image into a 2D float grid."""
+    """Convert a 2D grayscale, 3D (H, W, C), or DatasetSample image into a 2D float grid."""
+    if hasattr(image, "image") and hasattr(image, "label"):
+        image = image.image
     raw = image.tolist() if hasattr(image, "tolist") else image
     if not isinstance(raw, (list, tuple)) or not raw:
         raise ValueError("image must be a non-empty 2D (or HxWxC) sequence.")
@@ -75,57 +79,98 @@ class HuMomentsResult:
         }
 
 
+def _otsu_threshold(grid: list[list[float]], log_eps: float) -> float | None:
+    """Compute global Otsu threshold over a 2D float grid, or None if constant."""
+    min_val = math.inf
+    max_val = -math.inf
+    for row in grid:
+        for val in row:
+            if val < min_val:
+                min_val = val
+            if val > max_val:
+                max_val = val
+
+    span = max_val - min_val
+    if span <= log_eps:
+        return None
+
+    bins = 256
+    scale = (bins - 1) / span
+    hist = [0] * bins
+    total_count = 0
+    for row in grid:
+        for val in row:
+            idx = int((val - min_val) * scale)
+            if idx < 0:
+                idx = 0
+            elif idx >= bins:
+                idx = bins - 1
+            hist[idx] += 1
+            total_count += 1
+
+    total_sum = sum(i * c for i, c in enumerate(hist))
+    w_bg = 0
+    sum_bg = 0.0
+    max_var = -1.0
+    best_bins: list[int] = []
+
+    for t in range(bins - 1):
+        w_bg += hist[t]
+        if w_bg == 0:
+            continue
+        w_fg = total_count - w_bg
+        if w_fg == 0:
+            break
+        sum_bg += t * hist[t]
+        mu_bg = sum_bg / w_bg
+        mu_fg = (total_sum - sum_bg) / w_fg
+        var_between = float(w_bg) * float(w_fg) * (mu_bg - mu_fg) ** 2
+        if var_between > max_var + 1e-12:
+            max_var = var_between
+            best_bins = [t]
+        elif abs(var_between - max_var) <= 1e-12:
+            best_bins.append(t)
+
+    if not best_bins:
+        return None
+    avg_bin = sum(best_bins) / len(best_bins)
+    return min_val + (avg_bin + 0.5) / scale
+
+
 def compute_hu_moments(
     image: Any,
-    threshold: float | None = None,
+    threshold: float | str | None = None,
     use_log_transform: bool = True,
     log_eps: float = 1e-30,
     abs_phi7: bool = False,
     op_counter: Any = None,
+    auto_polarity: bool = True,
 ) -> HuMomentsResult:
     """Compute the 7 classical Hu moment invariants for a 2D/3D image.
 
     Args:
-        image: 2D grayscale or 3D (H, W, C) image as nested sequences or ``.tolist()`` array.
-        threshold: Optional binarization threshold (``1.0`` if ``>= threshold`` else ``0.0``).
+        image: 2D grayscale, 3D (H, W, C), or ``DatasetSample`` image.
+        threshold: Optional binarization mode: numeric threshold (``1.0`` if
+            ``>= threshold``), ``"otsu"`` for automatic global Otsu thresholding,
+            or ``None`` for non-negative raw intensity weighting.
         use_log_transform: Retained for API parity with ``extract_hu_features``; both
             ``raw_hu`` and ``log_hu`` are populated on ``HuMomentsResult``.
         log_eps: Numerical floor below which ``m00`` or ``|phi_i|`` is treated as zero.
         abs_phi7: If ``True``, take ``abs(phi7)`` before log-transforming for reflection
             invariance.
         op_counter: Optional ``metrics.OpCounter`` instance to record ``O(H*W)`` operations.
+        auto_polarity: When ``threshold == "otsu"``, invert foreground mask if the image
+            corners are brighter than the Otsu threshold (dark object on light background).
     """
     del use_log_transform
     if log_eps <= 0.0:
         raise ValueError(f"log_eps must be positive, got {log_eps}.")
+    if isinstance(threshold, str) and threshold != "otsu":
+        raise ValueError(f"Unsupported string threshold {threshold!r}; expected 'otsu'.")
 
     grid = _to_2d_float_grid(image)
     height = len(grid)
     width = len(grid[0])
-
-    masses: list[list[float]] = []
-    m00 = 0.0
-    m10 = 0.0
-    m01 = 0.0
-
-    for y, row in enumerate(grid):
-        mass_row: list[float] = []
-        for x, raw_val in enumerate(row):
-            if threshold is not None:
-                val = 1.0 if raw_val >= threshold else 0.0
-            else:
-                val = raw_val if raw_val > 0.0 else 0.0
-            mass_row.append(val)
-            m00 += val
-            m10 += x * val
-            m01 += y * val
-        masses.append(mass_row)
-
-    if op_counter is not None:
-        n_pixels = height * width
-        op_counter.add_memory_reads(n_pixels)
-        op_counter.add_comparisons(n_pixels + 1)
-        op_counter.add_flops(5 * n_pixels)
 
     zero_central = {
         "mu20": 0.0,
@@ -145,6 +190,57 @@ def compute_hu_moments(
         "eta12": 0.0,
         "eta03": 0.0,
     }
+
+    otsu_t: float | None = None
+    invert_fg = False
+    if threshold == "otsu":
+        otsu_t = _otsu_threshold(grid, log_eps)
+        if op_counter is not None:
+            n_pixels = height * width
+            op_counter.add_memory_reads(n_pixels)
+            op_counter.add_comparisons(2 * n_pixels + 256)
+            op_counter.add_flops(2 * n_pixels + 1536)
+        if otsu_t is None:
+            zeros = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            return HuMomentsResult(
+                m00=0.0,
+                centroid=(0.0, 0.0),
+                central_moments=zero_central,
+                normalized_moments=zero_norm,
+                raw_hu=zeros,
+                log_hu=zeros,
+                is_empty=True,
+            )
+        corner_mean = (grid[0][0] + grid[0][-1] + grid[-1][0] + grid[-1][-1]) / 4.0
+        invert_fg = auto_polarity and (corner_mean > otsu_t)
+
+    masses: list[list[float]] = []
+    m00 = 0.0
+    m10 = 0.0
+    m01 = 0.0
+
+    for y, row in enumerate(grid):
+        mass_row: list[float] = []
+        for x, raw_val in enumerate(row):
+            if threshold == "otsu":
+                assert otsu_t is not None
+                is_fg = raw_val <= otsu_t if invert_fg else raw_val > otsu_t
+                val = 1.0 if is_fg else 0.0
+            elif threshold is not None:
+                val = 1.0 if raw_val >= float(threshold) else 0.0
+            else:
+                val = raw_val if raw_val > 0.0 else 0.0
+            mass_row.append(val)
+            m00 += val
+            m10 += x * val
+            m01 += y * val
+        masses.append(mass_row)
+
+    if op_counter is not None:
+        n_pixels = height * width
+        op_counter.add_memory_reads(n_pixels)
+        op_counter.add_comparisons(n_pixels + 1)
+        op_counter.add_flops(5 * n_pixels)
 
     if m00 <= log_eps:
         zeros = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
@@ -257,11 +353,12 @@ def compute_hu_moments(
 def extract_hu_features(
     image: Any,
     *,
-    threshold: float | None = None,
+    threshold: float | str | None = None,
     use_log_transform: bool = True,
     log_eps: float = 1e-30,
     abs_phi7: bool = False,
     op_counter: Any = None,
+    auto_polarity: bool = True,
 ) -> tuple[float, ...]:
     """Extract the 7D Hu moment feature vector from an image."""
     result = compute_hu_moments(
@@ -271,6 +368,7 @@ def extract_hu_features(
         log_eps=log_eps,
         abs_phi7=abs_phi7,
         op_counter=op_counter,
+        auto_polarity=auto_polarity,
     )
     return result.log_hu if use_log_transform else result.raw_hu
 
@@ -296,7 +394,8 @@ class HuClassifierConfig:
 
     classifier_type: str = "knn"
     k_neighbors: int = 3
-    threshold: float | None = None
+    threshold: float | str | None = "otsu"
+    auto_polarity: bool = True
     use_log_transform: bool = True
     abs_phi7: bool = False
     standardize: bool = True
@@ -311,6 +410,10 @@ class HuClassifierConfig:
             )
         if self.k_neighbors < 1:
             raise ValueError(f"k_neighbors must be >= 1, got {self.k_neighbors}.")
+        if isinstance(self.threshold, str) and self.threshold != "otsu":
+            raise ValueError(
+                f"Unsupported string threshold {self.threshold!r}; expected 'otsu'."
+            )
         if self.reject_distance_threshold is not None and self.reject_distance_threshold < 0.0:
             raise ValueError(
                 "reject_distance_threshold must be >= 0, "
@@ -387,6 +490,7 @@ class HuMomentsClassifier:
                 threshold=self.config.threshold,
                 use_log_transform=self.config.use_log_transform,
                 abs_phi7=self.config.abs_phi7,
+                auto_polarity=self.config.auto_polarity,
             )
             for img in image_list
         ]
@@ -435,6 +539,7 @@ class HuMomentsClassifier:
             use_log_transform=self.config.use_log_transform,
             abs_phi7=self.config.abs_phi7,
             op_counter=op_counter,
+            auto_polarity=self.config.auto_polarity,
         )
         vec = self._standardize_vector(feat, op_counter=op_counter)
 
@@ -498,6 +603,27 @@ class HuMomentsClassifier:
         return (n_vecs * 7 + 14) * 8
 
 
+def _unpack_samples_or_pair(payload: Any) -> tuple[list[Any], list[Any]]:
+    """Unpack either a ``(images, labels)`` pair or a sequence of ``DatasetSample``."""
+    if (
+        isinstance(payload, Sequence)
+        and not isinstance(payload, (str, bytes))
+        and len(payload) == 2
+        and not (hasattr(payload[0], "image") and hasattr(payload[0], "label"))
+    ):
+        imgs, lbls = payload[0], payload[1]
+        img_list = list(imgs)
+        lbl_list = lbls.tolist() if hasattr(lbls, "tolist") else list(lbls)
+        return img_list, lbl_list
+
+    samples = list(payload)
+    if samples and all(hasattr(s, "image") and hasattr(s, "label") for s in samples):
+        return [s.image for s in samples], [s.label for s in samples]
+    raise ValueError(
+        "Expected (images, labels) pair or non-empty sequence of DatasetSample objects."
+    )
+
+
 def evaluate_hu_baseline(
     model: HuMomentsClassifier,
     test_images: Sequence[Any],
@@ -505,10 +631,8 @@ def evaluate_hu_baseline(
     *,
     dataset_name: str = "synthetic",
     labels: Iterable[Any] | None = None,
-    resolution_splits: Mapping[tuple[int, int], tuple[Sequence[Any], Iterable[Any]]] | None = None,
-    robustness_splits: (
-        Mapping[str, Mapping[Any, tuple[Sequence[Any], Iterable[Any]]]] | None
-    ) = None,
+    resolution_splits: Mapping[tuple[int, int], Any] | None = None,
+    robustness_splits: Mapping[str, Mapping[Any, Any]] | None = None,
     warmup: int = 1,
     repeats: int = 1,
     confidence: float = 0.95,
@@ -551,9 +675,8 @@ def evaluate_hu_baseline(
     res_scalability = None
     if resolution_splits:
         res_points: list[Any] = []
-        for (height, width), (res_imgs, res_lbls) in resolution_splits.items():
-            res_img_list = list(res_imgs)
-            res_lbl_list = res_lbls.tolist() if hasattr(res_lbls, "tolist") else list(res_lbls)
+        for (height, width), res_payload in resolution_splits.items():
+            res_img_list, res_lbl_list = _unpack_samples_or_pair(res_payload)
             res_pred, res_lat = metrics_mod.measure_latency(
                 model.predict_one,
                 res_img_list,
@@ -599,11 +722,9 @@ def evaluate_hu_baseline(
     if robustness_splits:
         for pert, level_map in robustness_splits.items():
             level_preds: dict[Any, tuple[list[Any], list[Any]]] = {}
-            for lvl, (lvl_imgs, lvl_lbls) in level_map.items():
-                lvl_lbl_list = (
-                    lvl_lbls.tolist() if hasattr(lvl_lbls, "tolist") else list(lvl_lbls)
-                )
-                lvl_pred = model.predict(lvl_imgs)
+            for lvl, lvl_payload in level_map.items():
+                lvl_img_list, lvl_lbl_list = _unpack_samples_or_pair(lvl_payload)
+                lvl_pred = model.predict(lvl_img_list)
                 level_preds[lvl] = (lvl_lbl_list, lvl_pred)
             rob_curves[pert] = metrics_mod.evaluate_robustness_curve(
                 pert,
@@ -643,31 +764,58 @@ def evaluate_dataset_split(
     split_bundle: Any,
     config: HuClassifierConfig | None = None,
     *,
+    resolution_splits: Mapping[tuple[int, int], Any] | None = None,
+    robustness_splits: Mapping[str, Mapping[Any, Any]] | None = None,
     warmup: int = 1,
     repeats: int = 1,
     confidence: float = 0.95,
     n_resamples: int = 1000,
     seed: int = 42,
 ) -> tuple[HuMomentsClassifier, Any]:
-    """Fit and evaluate M1 Hu Moments on a split bundle (decoupled from P1-01)."""
-    train_images = _get_bundle_field(split_bundle, "train_images")
-    train_labels = _get_bundle_field(split_bundle, "train_labels")
-    test_images = _get_bundle_field(split_bundle, "test_images")
-    test_labels = _get_bundle_field(split_bundle, "test_labels")
-    if train_images is None or train_labels is None or test_images is None or test_labels is None:
-        raise ValueError(
-            "split_bundle must provide train_images, train_labels, test_images, and test_labels."
-        )
+    """Fit and evaluate M1 Hu Moments on a ``DatasetSplit`` or split bundle."""
+    if hasattr(split_bundle, "get_images_and_labels"):
+        train_images, train_labels = split_bundle.get_images_and_labels("train")
+        test_images, test_labels = split_bundle.get_images_and_labels("test")
+        dataset_name = getattr(split_bundle, "dataset_name", "synthetic")
+        labels = getattr(split_bundle, "labels", None)
+    else:
+        train_images = _get_bundle_field(split_bundle, "train_images")
+        train_labels = _get_bundle_field(split_bundle, "train_labels")
+        test_images = _get_bundle_field(split_bundle, "test_images")
+        test_labels = _get_bundle_field(split_bundle, "test_labels")
+        dataset_name = _get_bundle_field(split_bundle, "dataset_name", "synthetic")
+        labels = _get_bundle_field(split_bundle, "labels")
+        if (
+            train_images is None
+            or train_labels is None
+            or test_images is None
+            or test_labels is None
+        ):
+            raise ValueError(
+                "split_bundle must provide train_images, train_labels, "
+                "test_images, and test_labels."
+            )
+
+    res_splits = (
+        resolution_splits
+        if resolution_splits is not None
+        else _get_bundle_field(split_bundle, "resolution_splits")
+    )
+    rob_splits = (
+        robustness_splits
+        if robustness_splits is not None
+        else _get_bundle_field(split_bundle, "robustness_splits")
+    )
 
     classifier = HuMomentsClassifier(config=config).fit(train_images, train_labels)
     report = evaluate_hu_baseline(
         classifier,
         test_images,
         test_labels,
-        dataset_name=_get_bundle_field(split_bundle, "dataset_name", "synthetic"),
-        labels=_get_bundle_field(split_bundle, "labels"),
-        resolution_splits=_get_bundle_field(split_bundle, "resolution_splits"),
-        robustness_splits=_get_bundle_field(split_bundle, "robustness_splits"),
+        dataset_name=dataset_name,
+        labels=labels,
+        resolution_splits=res_splits,
+        robustness_splits=rob_splits,
         warmup=warmup,
         repeats=repeats,
         confidence=confidence,
@@ -675,3 +823,72 @@ def evaluate_dataset_split(
         seed=seed,
     )
     return classifier, report
+
+
+def _load_dataset_prep_module() -> Any:
+    """Load sibling phase1_python/src/01_dataset_preparation.py."""
+    module_name = "ubama_dataset_preparation"
+    if module_name in sys.modules:
+        return sys.modules[module_name]
+    ds_path = Path(__file__).resolve().with_name("01_dataset_preparation.py")
+    spec = importlib.util.spec_from_file_location(module_name, ds_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load dataset preparation module from {ds_path}.")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run a quick M1 Hu Moments baseline benchmark on synthetic dataset splits."""
+    parser = argparse.ArgumentParser(
+        description="Evaluate M1 Hu Moment Invariants baseline on synthetic shapes."
+    )
+    parser.add_argument("--samples-per-class", type=int, default=10)
+    parser.add_argument("--height", type=int, default=64)
+    parser.add_argument("--width", type=int, default=64)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--classifier",
+        choices=("knn", "nearest_centroid"),
+        default="knn",
+    )
+    parser.add_argument("--k-neighbors", type=int, default=3)
+    args = parser.parse_args(argv)
+
+    ds_mod = _load_dataset_prep_module()
+    samples = ds_mod.generate_synthetic_dataset(
+        samples_per_class=args.samples_per_class,
+        resolution=(args.height, args.width),
+        grayscale=False,
+        seed=args.seed,
+    )
+    split = ds_mod.stratified_split(samples, seed=args.seed, dataset_name="synthetic")
+    cfg = HuClassifierConfig(
+        classifier_type=args.classifier,
+        k_neighbors=args.k_neighbors,
+    )
+    _, report = evaluate_dataset_split(
+        split,
+        config=cfg,
+        warmup=1,
+        repeats=1,
+        n_resamples=100,
+        seed=args.seed,
+    )
+    summary = {
+        "method_id": report.method_id,
+        "dataset_name": report.dataset_name,
+        "accuracy": report.classification.accuracy,
+        "macro_f1": report.classification.macro_f1,
+        "mean_ms_per_image": report.latency.mean_ms_per_image,
+        "ops_per_image": report.complexity.ops_per_image,
+        "is_embedded_timing": report.timing_metadata.is_embedded_timing,
+    }
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
