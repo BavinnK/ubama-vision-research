@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -125,3 +126,93 @@ def test_mcunet_no_committed_weight_files_and_config_validation() -> None:
     unfitted = mcunet.MCUNetClassifier(_compact_config())
     with pytest.raises(RuntimeError, match="must be fitted"):
         unfitted.predict_one([[0.0] * 16 for _ in range(16)])
+
+
+def test_mcunet_deterministic_training_and_rejection() -> None:
+    ds = mcunet._load_dataset_prep_module()
+    samples = ds.generate_synthetic_dataset(
+        samples_per_class=4,
+        classes=("circle", "rectangle", "triangle"),
+        resolution=(32, 32),
+        grayscale=False,
+        seed=42,
+    )
+    split = ds.stratified_split(samples, seed=42, dataset_name="synthetic_m3_det")
+    tr_x, tr_y = split.get_images_and_labels("train")
+    te_x, _ = split.get_images_and_labels("test")
+
+    cfg = _compact_config(epochs=2, seed=77)
+    clf_a = mcunet.MCUNetClassifier(cfg).fit(tr_x, tr_y)
+    clf_b = mcunet.MCUNetClassifier(cfg).fit(tr_x, tr_y)
+
+    assert clf_a.history_ is not None
+    assert clf_a.history_ == clf_b.history_
+    assert clf_a.predict(te_x) == clf_b.predict(te_x)
+
+    rej_cfg = _compact_config(
+        epochs=1,
+        seed=77,
+        reject_confidence_threshold=0.9999,
+        reject_label=-1,
+    )
+    rej_clf = mcunet.MCUNetClassifier(rej_cfg).fit(tr_x, tr_y)
+    rej_preds = rej_clf.predict(te_x)
+    assert all(p == -1 for p in rej_preds)
+
+
+def test_mcunet_integration_with_01_dataset_preparation_metrics_and_cli(capsys: Any) -> None:
+    ds = mcunet._load_dataset_prep_module()
+    samples = ds.generate_synthetic_dataset(
+        samples_per_class=4,
+        classes=("circle", "rectangle", "triangle"),
+        resolution=(32, 32),
+        grayscale=False,
+        seed=42,
+    )
+    split = ds.stratified_split(samples, seed=42, dataset_name="synthetic_m3_test")
+    res_sweep = ds.build_resolution_sweep(resolutions=[(24, 24), (32, 32)], samples=split.test[:2])
+    rot_sweep = ds.build_perturbation_sweep(split.test, "rotation", levels=[0.0, 45.0], seed=42)
+
+    clf, report = mcunet.evaluate_dataset_split(
+        split,
+        config=_compact_config(epochs=2, seed=42),
+        resolution_splits=res_sweep,
+        robustness_splits={"rotation": rot_sweep},
+        warmup=0,
+        repeats=1,
+        n_resamples=40,
+        seed=42,
+    )
+    assert report.method_id == "M3_MCUNET"
+    assert report.dataset_name == "synthetic_m3_test"
+    assert report.timing_metadata.is_embedded_timing is False
+    assert report.memory.is_embedded_memory is False
+    assert report.memory.static_bytes == clf.estimate_static_bytes() > 0
+    assert report.complexity.big_o == "O(MACs)"
+    assert report.complexity.total_ops > 0
+    assert len(report.resolution_scalability.points) == 2
+    assert "rotation" in report.robustness_curves
+
+    decoded = json.loads(json.dumps(report.to_dict()))
+    assert decoded["method_id"] == "M3_MCUNET"
+
+    rc = mcunet.main(
+        [
+            "--samples-per-class",
+            "3",
+            "--height",
+            "32",
+            "--width",
+            "32",
+            "--epochs",
+            "1",
+            "--width-mult",
+            "0.5",
+        ]
+    )
+    assert rc == 0
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["method_id"] == "M3_MCUNET"
+    assert cli_out["total_params"] > 0
+    assert cli_out["total_macs"] > 0
+    assert cli_out["is_embedded_timing"] is False
