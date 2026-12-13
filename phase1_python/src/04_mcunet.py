@@ -9,9 +9,15 @@ exact same layer topology in minimal CI environments without PyTorch.
 
 from __future__ import annotations
 
+import argparse
+import importlib.util
+import json
 import math
 import random
-from dataclasses import dataclass
+import sys
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 
 try:
@@ -667,3 +673,654 @@ class StdlibMCUNet:
     def count_macs(self) -> int:
         """Return exact analytical MAC count for this architecture."""
         return self._complexity.total_macs
+
+
+def _load_metrics_module() -> Any:
+    """Load sibling phase1_python/src/metrics.py without requiring package setup."""
+    module_name = "ubama_metrics"
+    if module_name in sys.modules:
+        return sys.modules[module_name]
+    metrics_path = Path(__file__).resolve().with_name("metrics.py")
+    spec = importlib.util.spec_from_file_location(module_name, metrics_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load shared metrics harness from {metrics_path}.")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _load_dataset_prep_module() -> Any:
+    """Load sibling phase1_python/src/01_dataset_preparation.py."""
+    module_name = "ubama_dataset_preparation"
+    if module_name in sys.modules:
+        return sys.modules[module_name]
+    ds_path = Path(__file__).resolve().with_name("01_dataset_preparation.py")
+    spec = importlib.util.spec_from_file_location(module_name, ds_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load dataset preparation module from {ds_path}.")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@dataclass(frozen=True)
+class TrainingHistory:
+    """Deterministic training metrics per epoch for M3 MCUNet."""
+
+    backend: str
+    seed: int
+    epochs: int
+    train_losses: tuple[float, ...]
+    train_accuracies: tuple[float, ...]
+    val_accuracies: tuple[float, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize training history to JSON-compatible primitives."""
+        return {
+            "backend": self.backend,
+            "seed": self.seed,
+            "epochs": self.epochs,
+            "train_losses": list(self.train_losses),
+            "train_accuracies": list(self.train_accuracies),
+            "val_accuracies": list(self.val_accuracies),
+        }
+
+
+class MCUNetClassifier:
+    """Deterministic seeded MCUNet training and evaluation wrapper (M3 baseline)."""
+
+    def __init__(self, config: MCUNetConfig | None = None) -> None:
+        self.config = config if config is not None else MCUNetConfig()
+        self.resolved_backend = self._resolve_backend(self.config.backend)
+        self._is_fitted = False
+        self._classes: tuple[Any, ...] = ()
+        self._class_to_idx: dict[Any, int] = {}
+        self._fitted_config: MCUNetConfig = self.config
+        self._model: Any = None
+        self.history_: TrainingHistory | None = None
+
+    @staticmethod
+    def _resolve_backend(backend: str) -> str:
+        if backend == "torch":
+            if not TORCH_AVAILABLE:
+                raise RuntimeError(
+                    "MCUNet backend='torch' requested, but PyTorch is not installed."
+                )
+            return "torch"
+        if backend == "stdlib":
+            return "stdlib"
+        return "torch" if TORCH_AVAILABLE else "stdlib"
+
+    def _fit_torch(
+        self,
+        train_chw: list[list[list[list[float]]]],
+        train_idx: list[int],
+        val_chw: list[list[list[list[float]]]] | None,
+        val_idx: list[int] | None,
+    ) -> TrainingHistory:
+        assert torch is not None and nn is not None
+        torch.manual_seed(self._fitted_config.seed)
+        if hasattr(torch, "use_deterministic_algorithms"):
+            torch.use_deterministic_algorithms(True, warn_only=True)
+
+        device = torch.device(self._fitted_config.device)
+        model = TorchMCUNet(self._fitted_config).to(device)
+        criterion = nn.CrossEntropyLoss()
+        optimizer = torch.optim.Adam(
+            model.parameters(),
+            lr=self._fitted_config.learning_rate,
+            weight_decay=self._fitted_config.weight_decay,
+        )
+
+        x_train = torch.tensor(train_chw, dtype=torch.float32, device=device)
+        y_train = torch.tensor(train_idx, dtype=torch.long, device=device)
+        x_val = (
+            torch.tensor(val_chw, dtype=torch.float32, device=device)
+            if val_chw
+            else None
+        )
+        y_val = (
+            torch.tensor(val_idx, dtype=torch.long, device=device)
+            if val_idx
+            else None
+        )
+
+        rng = random.Random(self._fitted_config.seed)
+        n_samples = len(train_idx)
+        batch_size = min(self._fitted_config.batch_size, n_samples)
+        train_losses: list[float] = []
+        train_accs: list[float] = []
+        val_accs: list[float] = []
+
+        for _ in range(self._fitted_config.epochs):
+            model.train()
+            order = list(range(n_samples))
+            rng.shuffle(order)
+            epoch_loss = 0.0
+            correct = 0
+
+            for start in range(0, n_samples, batch_size):
+                batch_ids = order[start : start + batch_size]
+                bx = x_train[batch_ids]
+                by = y_train[batch_ids]
+                optimizer.zero_grad()
+                logits = model(bx)
+                loss = criterion(logits, by)
+                loss.backward()
+                optimizer.step()
+                epoch_loss += float(loss.item()) * len(batch_ids)
+                preds = logits.argmax(dim=1)
+                correct += int((preds == by).sum().item())
+
+            train_losses.append(epoch_loss / n_samples)
+            train_accs.append(correct / n_samples)
+
+            if x_val is not None and y_val is not None:
+                model.eval()
+                with torch.no_grad():
+                    v_logits = model(x_val)
+                    v_acc = float((v_logits.argmax(dim=1) == y_val).float().mean().item())
+                val_accs.append(v_acc)
+
+        model.eval()
+        self._model = model
+        return TrainingHistory(
+            backend="torch",
+            seed=self._fitted_config.seed,
+            epochs=self._fitted_config.epochs,
+            train_losses=tuple(train_losses),
+            train_accuracies=tuple(train_accs),
+            val_accuracies=tuple(val_accs),
+        )
+
+    def _fit_stdlib(
+        self,
+        train_chw: list[list[list[list[float]]]],
+        train_idx: list[int],
+        val_chw: list[list[list[list[float]]]] | None,
+        val_idx: list[int] | None,
+    ) -> TrainingHistory:
+        model = StdlibMCUNet(self._fitted_config)
+        # Extract pooled conv embeddings once per training image for deterministic head SGD
+        train_embs = [model.extract_embedding(chw) for chw in train_chw]
+        val_embs = [model.extract_embedding(chw) for chw in val_chw] if val_chw else None
+
+        rng = random.Random(self._fitted_config.seed)
+        n_samples = len(train_idx)
+        batch_size = min(self._fitted_config.batch_size, n_samples)
+        num_classes = self._fitted_config.num_classes
+        emb_dim = model.last_channels
+        lr = self._fitted_config.learning_rate
+        wd = self._fitted_config.weight_decay
+
+        train_losses: list[float] = []
+        train_accs: list[float] = []
+        val_accs: list[float] = []
+
+        for _ in range(self._fitted_config.epochs):
+            order = list(range(n_samples))
+            rng.shuffle(order)
+            epoch_loss = 0.0
+            correct = 0
+
+            for start in range(0, n_samples, batch_size):
+                batch_ids = order[start : start + batch_size]
+                grad_w = [[0.0] * emb_dim for _ in range(num_classes)]
+                grad_b = [0.0] * num_classes
+                b_len = float(len(batch_ids))
+
+                for idx in batch_ids:
+                    emb = train_embs[idx]
+                    target = train_idx[idx]
+                    logits = model.forward_from_embedding(emb)
+                    probs = _softmax(logits)
+                    p_true = max(probs[target], 1e-12)
+                    epoch_loss += -math.log(p_true)
+                    pred = max(range(num_classes), key=lambda c: probs[c])
+                    if pred == target:
+                        correct += 1
+                    for c in range(num_classes):
+                        diff = probs[c] - (1.0 if c == target else 0.0)
+                        grad_b[c] += diff
+                        gw_c = grad_w[c]
+                        for d in range(emb_dim):
+                            gw_c[d] += diff * emb[d]
+
+                for c in range(num_classes):
+                    model.head_b[c] -= lr * (grad_b[c] / b_len)
+                    w_c = model.head_w[c]
+                    gw_c = grad_w[c]
+                    for d in range(emb_dim):
+                        w_c[d] -= lr * (gw_c[d] / b_len + wd * w_c[d])
+
+            train_losses.append(epoch_loss / n_samples)
+            train_accs.append(correct / n_samples)
+
+            if val_embs is not None and val_idx:
+                v_correct = 0
+                for emb, target in zip(val_embs, val_idx, strict=True):
+                    logits = model.forward_from_embedding(emb)
+                    pred = max(range(num_classes), key=lambda c: logits[c])
+                    if pred == target:
+                        v_correct += 1
+                val_accs.append(v_correct / len(val_idx))
+
+        self._model = model
+        return TrainingHistory(
+            backend="stdlib",
+            seed=self._fitted_config.seed,
+            epochs=self._fitted_config.epochs,
+            train_losses=tuple(train_losses),
+            train_accuracies=tuple(train_accs),
+            val_accuracies=tuple(val_accs),
+        )
+
+    def fit(
+        self,
+        images: Iterable[Any],
+        labels: Iterable[Any],
+        val_images: Iterable[Any] | None = None,
+        val_labels: Iterable[Any] | None = None,
+    ) -> MCUNetClassifier:
+        """Deterministically train MCUNet on training split (never writes weight files)."""
+        img_list = list(images)
+        lbl_list = labels.tolist() if hasattr(labels, "tolist") else list(labels)
+        if not img_list:
+            raise ValueError("Training images must not be empty.")
+        if len(img_list) != len(lbl_list):
+            raise ValueError(
+                f"Training images/labels length mismatch: {len(img_list)} != {len(lbl_list)}."
+            )
+        if self.config.reject_label is not None and any(
+            lbl == self.config.reject_label for lbl in lbl_list
+        ):
+            raise ValueError("Training labels must not contain reject_label.")
+
+        classes = tuple(dict.fromkeys(lbl_list))
+        if len(classes) < 2:
+            raise ValueError(f"MCUNet training requires at least 2 classes, got {len(classes)}.")
+        self._classes = classes
+        self._class_to_idx = {cls: i for i, cls in enumerate(classes)}
+        self._fitted_config = replace(self.config, num_classes=len(classes))
+
+        target_hw = self._fitted_config.input_resolution
+        in_c = self._fitted_config.in_channels
+        train_chw = [_image_to_chw_float(im, target_hw, in_c) for im in img_list]
+        train_idx = [self._class_to_idx[lbl] for lbl in lbl_list]
+
+        val_chw: list[list[list[list[float]]]] | None = None
+        val_idx: list[int] | None = None
+        if val_images is not None and val_labels is not None:
+            v_imgs = list(val_images)
+            v_lbls = val_labels.tolist() if hasattr(val_labels, "tolist") else list(val_labels)
+            if v_imgs and len(v_imgs) == len(v_lbls) and all(
+                lbl in self._class_to_idx for lbl in v_lbls
+            ):
+                val_chw = [_image_to_chw_float(im, target_hw, in_c) for im in v_imgs]
+                val_idx = [self._class_to_idx[lbl] for lbl in v_lbls]
+
+        if self.resolved_backend == "torch":
+            self.history_ = self._fit_torch(train_chw, train_idx, val_chw, val_idx)
+        else:
+            self.history_ = self._fit_stdlib(train_chw, train_idx, val_chw, val_idx)
+        self._is_fitted = True
+        return self
+
+    def predict_proba_one(self, image: Any, op_counter: Any = None) -> dict[Any, float]:
+        """Return class probability mapping for a single image."""
+        if not self._is_fitted or self._model is None:
+            raise RuntimeError("MCUNetClassifier must be fitted before calling predict_proba_one.")
+
+        chw = _image_to_chw_float(
+            image,
+            self._fitted_config.input_resolution,
+            self._fitted_config.in_channels,
+        )
+        if self.resolved_backend == "torch":
+            assert torch is not None
+            device = torch.device(self._fitted_config.device)
+            with torch.no_grad():
+                tensor = torch.tensor([chw], dtype=torch.float32, device=device)
+                logits = self._model(tensor)[0].cpu().tolist()
+            probs = _softmax([float(v) for v in logits])
+            if op_counter is not None:
+                comp = self.complexity()
+                op_counter.add_flops(comp.total_flops)
+                op_counter.add_memory_reads(comp.total_params)
+        else:
+            probs = self._model.predict_proba(chw, op_counter=op_counter)
+
+        return {
+            cls: prob for cls, prob in zip(self._classes, probs, strict=True)
+        }
+
+    def predict_one(self, image: Any, op_counter: Any = None) -> Any:
+        """Predict class label (or reject_label when confidence is below threshold)."""
+        proba = self.predict_proba_one(image, op_counter=op_counter)
+        best_cls = max(self._classes, key=lambda c: proba[c])
+        best_prob = proba[best_cls]
+        if op_counter is not None:
+            op_counter.add_comparisons(len(self._classes))
+        if self._fitted_config.reject_confidence_threshold is not None:
+            if op_counter is not None:
+                op_counter.add_comparisons(1)
+            if best_prob < self._fitted_config.reject_confidence_threshold:
+                return self._fitted_config.reject_label
+        return best_cls
+
+    def predict(self, images: Iterable[Any], op_counter: Any = None) -> list[Any]:
+        """Predict class labels for an iterable of images."""
+        return [self.predict_one(img, op_counter=op_counter) for img in images]
+
+    def complexity(self) -> MCUNetComplexity:
+        """Return analytical parameter, MAC, FLOP, and weight footprint summary."""
+        return estimate_mcunet_complexity(self._fitted_config)
+
+    def estimate_static_bytes(self) -> int:
+        """Return FP32 weight footprint in bytes for MemoryReport."""
+        return self.complexity().fp32_weight_bytes
+
+
+def _unpack_samples_or_pair(payload: Any) -> tuple[list[Any], list[Any]]:
+    """Unpack either a ``(images, labels)`` pair or a sequence of ``DatasetSample``."""
+    if (
+        isinstance(payload, Sequence)
+        and not isinstance(payload, (str, bytes))
+        and len(payload) == 2
+        and not (hasattr(payload[0], "image") and hasattr(payload[0], "label"))
+    ):
+        imgs, lbls = payload[0], payload[1]
+        img_list = list(imgs)
+        lbl_list = lbls.tolist() if hasattr(lbls, "tolist") else list(lbls)
+        return img_list, lbl_list
+
+    samples = list(payload)
+    if samples and all(hasattr(s, "image") and hasattr(s, "label") for s in samples):
+        return [s.image for s in samples], [s.label for s in samples]
+    raise ValueError(
+        "Expected (images, labels) pair or non-empty sequence of DatasetSample objects."
+    )
+
+
+def evaluate_mcunet_baseline(
+    model: MCUNetClassifier,
+    test_images: Sequence[Any],
+    test_labels: Iterable[Any],
+    *,
+    dataset_name: str = "synthetic",
+    labels: Iterable[Any] | None = None,
+    resolution_splits: Mapping[tuple[int, int], Any] | None = None,
+    robustness_splits: Mapping[str, Mapping[Any, Any]] | None = None,
+    warmup: int = 1,
+    repeats: int = 1,
+    confidence: float = 0.95,
+    n_resamples: int = 1000,
+    seed: int = 42,
+) -> Any:
+    """Evaluate a fitted MCUNetClassifier using the shared 13-metric harness."""
+    metrics_mod = _load_metrics_module()
+    test_img_list = list(test_images)
+    test_lbl_list = (
+        test_labels.tolist() if hasattr(test_labels, "tolist") else list(test_labels)
+    )
+    if not test_img_list:
+        raise ValueError("test_images must not be empty.")
+    if len(test_img_list) != len(test_lbl_list):
+        raise ValueError(
+            "test_images/test_labels length mismatch: "
+            f"{len(test_img_list)} != {len(test_lbl_list)}."
+        )
+
+    comp_info = model.complexity()
+    y_pred, latency_rep = metrics_mod.measure_latency(
+        model.predict_one,
+        test_img_list,
+        warmup=warmup,
+        repeats=repeats,
+        confidence=confidence,
+        seed=seed,
+    )
+    _, complexity_rep = metrics_mod.measure_ops(
+        lambda img, counter: model.predict_one(img, op_counter=counter),
+        test_img_list,
+        big_o="O(MACs)",
+        notes=(
+            f"M3 MCUNet ({model.resolved_backend}, params={comp_info.total_params}, "
+            f"macs={comp_info.total_macs})"
+        ),
+    )
+    _, memory_rep = metrics_mod.measure_memory(
+        lambda: model.predict(test_img_list),
+        static_bytes=model.estimate_static_bytes(),
+    )
+
+    res_scalability = None
+    if resolution_splits:
+        res_points: list[Any] = []
+        for (height, width), res_payload in resolution_splits.items():
+            res_img_list, res_lbl_list = _unpack_samples_or_pair(res_payload)
+            res_pred, res_lat = metrics_mod.measure_latency(
+                model.predict_one,
+                res_img_list,
+                warmup=0,
+                repeats=1,
+                confidence=confidence,
+                seed=seed,
+            )
+            _, res_ops = metrics_mod.measure_ops(
+                lambda img, counter: model.predict_one(img, op_counter=counter),
+                res_img_list,
+                big_o="O(MACs)",
+            )
+            _, res_mem = metrics_mod.measure_memory(
+                lambda imgs=res_img_list: model.predict(imgs),
+                static_bytes=model.estimate_static_bytes(),
+            )
+            cls_rep = metrics_mod.compute_classification_metrics(
+                res_lbl_list,
+                res_pred,
+                labels=labels,
+                reject_label=model.config.reject_label,
+            )
+            res_points.append(
+                metrics_mod.ResolutionPoint(
+                    height=height,
+                    width=width,
+                    pixel_count=height * width,
+                    accuracy=cls_rep.accuracy,
+                    macro_f1=cls_rep.macro_f1,
+                    rejection_rate=cls_rep.rejection_rate,
+                    mean_ms_per_image=res_lat.mean_ms_per_image,
+                    ops_per_image=res_ops.ops_per_image,
+                    total_peak_mb=res_mem.total_peak_mb,
+                )
+            )
+        res_scalability = metrics_mod.evaluate_resolution_scalability(
+            res_points,
+            timing_metadata=latency_rep.timing_metadata,
+        )
+
+    rob_curves: dict[str, Any] = {}
+    if robustness_splits:
+        for pert, level_map in robustness_splits.items():
+            level_preds: dict[Any, tuple[list[Any], list[Any]]] = {}
+            for lvl, lvl_payload in level_map.items():
+                lvl_img_list, lvl_lbl_list = _unpack_samples_or_pair(lvl_payload)
+                lvl_pred = model.predict(lvl_img_list)
+                level_preds[lvl] = (lvl_lbl_list, lvl_pred)
+            rob_curves[pert] = metrics_mod.evaluate_robustness_curve(
+                pert,
+                level_preds,
+                labels=labels,
+                reject_label=model.config.reject_label,
+                confidence=confidence,
+                n_resamples=n_resamples,
+                seed=seed,
+            )
+
+    return metrics_mod.build_evaluation_report(
+        method_id="M3_MCUNET",
+        dataset_name=dataset_name,
+        y_true=test_lbl_list,
+        y_pred=y_pred,
+        labels=labels,
+        reject_label=model.config.reject_label,
+        latency=latency_rep,
+        complexity=complexity_rep,
+        memory=memory_rep,
+        resolution_scalability=res_scalability,
+        robustness_curves=rob_curves,
+        confidence=confidence,
+        n_resamples=n_resamples,
+        seed=seed,
+    )
+
+
+def _get_bundle_field(bundle: Any, name: str, default: Any = None) -> Any:
+    if isinstance(bundle, Mapping):
+        return bundle.get(name, default)
+    return getattr(bundle, name, default)
+
+
+def evaluate_dataset_split(
+    split_bundle: Any,
+    config: MCUNetConfig | None = None,
+    *,
+    resolution_splits: Mapping[tuple[int, int], Any] | None = None,
+    robustness_splits: Mapping[str, Mapping[Any, Any]] | None = None,
+    warmup: int = 1,
+    repeats: int = 1,
+    confidence: float = 0.95,
+    n_resamples: int = 1000,
+    seed: int = 42,
+) -> tuple[MCUNetClassifier, Any]:
+    """Fit and evaluate M3 MCUNet on a ``DatasetSplit`` or split bundle."""
+    val_images = None
+    val_labels = None
+    if hasattr(split_bundle, "get_images_and_labels"):
+        train_images, train_labels = split_bundle.get_images_and_labels("train")
+        test_images, test_labels = split_bundle.get_images_and_labels("test")
+        if getattr(split_bundle, "val", None):
+            val_images, val_labels = split_bundle.get_images_and_labels("val")
+        dataset_name = getattr(split_bundle, "dataset_name", "synthetic")
+        labels = getattr(split_bundle, "labels", None)
+    else:
+        train_images = _get_bundle_field(split_bundle, "train_images")
+        train_labels = _get_bundle_field(split_bundle, "train_labels")
+        val_images = _get_bundle_field(split_bundle, "val_images")
+        val_labels = _get_bundle_field(split_bundle, "val_labels")
+        test_images = _get_bundle_field(split_bundle, "test_images")
+        test_labels = _get_bundle_field(split_bundle, "test_labels")
+        dataset_name = _get_bundle_field(split_bundle, "dataset_name", "synthetic")
+        labels = _get_bundle_field(split_bundle, "labels")
+        if (
+            train_images is None
+            or train_labels is None
+            or test_images is None
+            or test_labels is None
+        ):
+            raise ValueError(
+                "split_bundle must provide train_images, train_labels, "
+                "test_images, and test_labels."
+            )
+
+    res_splits = (
+        resolution_splits
+        if resolution_splits is not None
+        else _get_bundle_field(split_bundle, "resolution_splits")
+    )
+    rob_splits = (
+        robustness_splits
+        if robustness_splits is not None
+        else _get_bundle_field(split_bundle, "robustness_splits")
+    )
+
+    classifier = MCUNetClassifier(config=config).fit(
+        train_images,
+        train_labels,
+        val_images=val_images,
+        val_labels=val_labels,
+    )
+    report = evaluate_mcunet_baseline(
+        classifier,
+        test_images,
+        test_labels,
+        dataset_name=dataset_name,
+        labels=labels,
+        resolution_splits=res_splits,
+        robustness_splits=rob_splits,
+        warmup=warmup,
+        repeats=repeats,
+        confidence=confidence,
+        n_resamples=n_resamples,
+        seed=seed,
+    )
+    return classifier, report
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run a quick M3 MCUNet baseline benchmark on synthetic dataset splits."""
+    parser = argparse.ArgumentParser(
+        description="Evaluate M3 MCUNet baseline on synthetic shapes."
+    )
+    parser.add_argument("--samples-per-class", type=int, default=6)
+    parser.add_argument("--height", type=int, default=32)
+    parser.add_argument("--width", type=int, default=32)
+    parser.add_argument("--epochs", type=int, default=2)
+    parser.add_argument("--width-mult", type=float, default=0.5)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--backend",
+        choices=("auto", "torch", "stdlib"),
+        default="auto",
+    )
+    args = parser.parse_args(argv)
+
+    ds_mod = _load_dataset_prep_module()
+    samples = ds_mod.generate_synthetic_dataset(
+        samples_per_class=args.samples_per_class,
+        classes=("circle", "rectangle", "triangle", "star"),
+        resolution=(args.height, args.width),
+        grayscale=False,
+        seed=args.seed,
+    )
+    split = ds_mod.stratified_split(samples, seed=args.seed, dataset_name="synthetic")
+    cfg = MCUNetConfig(
+        in_channels=3,
+        num_classes=len(split.class_names),
+        input_resolution=(args.height, args.width),
+        width_mult=args.width_mult,
+        epochs=args.epochs,
+        seed=args.seed,
+        backend=args.backend,
+    )
+    clf, report = evaluate_dataset_split(
+        split,
+        config=cfg,
+        warmup=0,
+        repeats=1,
+        n_resamples=60,
+        seed=args.seed,
+    )
+    comp = clf.complexity()
+    summary = {
+        "method_id": report.method_id,
+        "dataset_name": report.dataset_name,
+        "backend": clf.resolved_backend,
+        "total_params": comp.total_params,
+        "total_macs": comp.total_macs,
+        "fp32_weight_kb": comp.fp32_weight_bytes / 1024.0,
+        "accuracy": report.classification.accuracy,
+        "macro_f1": report.classification.macro_f1,
+        "mean_ms_per_image": report.latency.mean_ms_per_image,
+        "ops_per_image": report.complexity.ops_per_image,
+        "is_embedded_timing": report.timing_metadata.is_embedded_timing,
+    }
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
