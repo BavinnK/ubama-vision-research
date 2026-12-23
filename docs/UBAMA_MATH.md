@@ -154,7 +154,7 @@ If $M_{00}^- > 0$, the exact minimum and maximum centroid coordinates over all $
 
 $$\bar{x}^- = \min_{0 \le t \le W} \lambda_x^-(t), \quad \bar{x}^+ = \max_{0 \le s \le W} \lambda_x^+(s), \qquad \bar{y}^- = \min_{0 \le t \le H} \lambda_y^-(t), \quad \bar{y}^+ = \max_{0 \le s \le H} \lambda_y^+(s),$$
 
-and satisfy strict domination over naive interval division:
+and satisfy domination (strict whenever $U$ spans positive coordinates) over naive interval division:
 
 $$0 \le \bar{x}_{\text{naive}}^- \le \bar{x}^- \le \bar{x}(B) \le \bar{x}^+ \le \min(W - 1,\; \bar{x}_{\text{naive}}^+).$$
 
@@ -223,7 +223,7 @@ $$\begin{aligned}
 \mu_{12}(B) &= \widetilde{M}_{12}(B) - 2\,\delta_{\bar{y}}(B)\,\widetilde{M}_{11}(B) - \delta_{\bar{x}}(B)\,\widetilde{M}_{02}(B) + 2\,\delta_{\bar{x}}(B)\,\delta_{\bar{y}}(B)^2 M_{00}(B).
 \end{aligned}$$
 
-Let $\Delta_{\bar{x}} = [\bar{x}^- - x_{\text{ref}},\; \bar{x}^+ - x_{\text{ref}}]$, $\Delta_{\bar{y}} = [\bar{y}^- - y_{\text{ref}},\; \bar{y}^+ - y_{\text{ref}}]$, $\mathbf{M}_{00} = [M_{00}^-, M_{00}^+]$, and $\widetilde{\mathbf{M}}_{pq} = [\widetilde{M}_{pq}^-, \widetilde{M}_{pq}^+]$. Evaluating the seven identities above with the interval operators of Section 2.1 (and clamping $\mu_{20}^-, \mu_{02}^-$ at $0$, since $\mu_{20}(B) \ge 0$ and $\mu_{02}(B) \ge 0$ for all non-negative $B$) defines the sound reference-shifted enclosure $I_{\text{ref}}(\mu_{pq}) = [\mu_{pq}^{\text{ref},-},\; \mu_{pq}^{\text{ref},+}]$:
+Let $\Delta_{\bar{x}} = [\bar{x}^- - x_{\text{ref}},\; \bar{x}^+ - x_{\text{ref}}]$, $\Delta_{\bar{y}} = [\bar{y}^- - y_{\text{ref}},\; \bar{y}^+ - y_{\text{ref}}]$, $\mathbf{M}_{00} = [M_{00}^-, M_{00}^+]$, and $\widetilde{\mathbf{M}}_{pq} = [\widetilde{M}_{pq}^-, \widetilde{M}_{pq}^+]$. Evaluating the seven identities above with the interval operators of Section 2.1—and clamping **both** endpoints of $\mu_{20}$ and $\mu_{02}$ to preserve non-negativity and interval validity under finite-precision rounding ($\mu_{20}^- \leftarrow \max(0, \mu_{20}^-),\; \mu_{20}^+ \leftarrow \max(\mu_{20}^-, \mu_{20}^+)$ and $\mu_{02}^- \leftarrow \max(0, \mu_{02}^-),\; \mu_{02}^+ \leftarrow \max(\mu_{02}^-, \mu_{02}^+)$, preventing inverted $[0, -\epsilon_{\text{fp}}]$ intervals on collinear masks)—defines the sound reference-shifted enclosure $I_{\text{ref}}(\mu_{pq}) = [\mu_{pq}^{\text{ref},-},\; \mu_{pq}^{\text{ref},+}]$:
 
 $$\begin{aligned}
 I_{\text{ref}}(\mu_{20}) &= \bigl(\widetilde{\mathbf{M}}_{20} \ominus \bigl(\operatorname{sq}(\Delta_{\bar{x}}) \otimes_+ \mathbf{M}_{00}\bigr)\bigr) \cap [0, \infty), \\
@@ -241,7 +241,7 @@ For every $(p, q)$ with $p + q \in \{2, 3\}$ and every $B \in \mathcal{B}(B^-, B
 2. **Exact translation invariance:** Shifting the image mask by any integer offset $(t_x, t_y)$ shifts $\bar{x}^\pm$ and $x_{\text{ref}}$ identically by $(t_x, t_y)$, leaving $\Delta_x, \Delta_y, \Delta_{\bar{x}}, \Delta_{\bar{y}}, \widetilde{\mathbf{M}}_{pq}$, $I_{\text{pix}}(\mu_{pq})$, and $I_{\text{ref}}(\mu_{pq})$ completely invariant.
 3. **Zero-uncertainty exactness:** When $U = \emptyset$ ($B^- = B^+ = B$), $\Delta_{\bar{x}} = [\bar{x} - x_{\text{ref}}, \bar{x} - x_{\text{ref}}]$, $\Delta_{\bar{y}} = [\bar{y} - y_{\text{ref}}, \bar{y} - y_{\text{ref}}]$, and every $\widetilde{\mathbf{M}}_{pq}$ collapses to $[\widetilde{M}_{pq}(B), \widetilde{M}_{pq}(B)]$, so both $I_{\text{ref}}(\mu_{pq})$ and $I_{\text{pix}}(\mu_{pq})$ collapse to the exact classical scalar $[\mu_{pq}(B), \mu_{pq}(B)]$ for *any* fixed $(x_{\text{ref}}, y_{\text{ref}})$.
 
-> **Canonical Choice for Incremental Pipeline (`#8`, `#10`):** Using $I_{\text{ref}}(\mu_{pq})$ with $(x_{\text{ref}}, y_{\text{ref}})$ fixed at frame initialization enables $O(1)$ central-moment updates per refined pixel with zero full-frame rescans and strict inclusion-isotonic contraction across refinement iterations (optionally intersected with $I_{\text{pix}}(\mu_{pq})$ on single-shot `K_max = 0` evaluation).
+> **Canonical Choice for Incremental Pipeline & Ablations (`#8`, `#10`, `#12`, `#14`):** $I_{\text{ref}}(\mu_{pq})$ with $(x_{\text{ref}}, y_{\text{ref}})$ fixed at frame initialization is locked as the **uniform default central-moment enclosure** across `UBAMA-V1`, `UBAMA-V2`, and `UBAMA-Full` (in `10_ubama_complete.py` and `12_ablation_study.py`), enabling $O(1)$ central-moment updates per refined pixel with zero full-frame rescans, strict inclusion-isotonic contraction across refinement iterations, and exact equivalence between `UBAMA-Full(K_max=0)` and `UBAMA-V1` ($I_{\text{ref}}(\mu_{pq}) \cap I_{\text{pix}}(\mu_{pq})$ may still be exposed as an optional standalone tightening mode outside progressive ablation comparisons).
 
 ### 2.5 Incremental Moment Updates ($O(1)$ per Resolved Pixel) & STM32H723ZGT6 Determinism
 
@@ -254,16 +254,18 @@ $$\delta^- = b^- - B^-(x_0, y_0) \ge 0, \qquad \delta^+ = b^+ - B^+(x_0, y_0) \l
 
    $$\Delta M_{pq}^- = x_0^p y_0^q \bigl(b^- - B^-(x_0, y_0)\bigr) = x_0^p y_0^q\,\delta^-, \qquad \Delta M_{pq}^+ = x_0^p y_0^q \bigl(b^+ - B^+(x_0, y_0)\bigr) = x_0^p y_0^q\,\delta^+,$$
 
-   $$\bigl(M_{pq}^-\bigr)_{\text{new}} = M_{pq}^- + \Delta M_{pq}^-, \qquad \bigl(M_{pq}^+\bigr)_{\text{new}} = M_{pq}^+ + \Delta M_{pq}^+.$$
+   $$\bigl(M_{pq}^-\bigr)_{\text{new}} = M_{pq}^- + \Delta M_{pq}^-, \qquad \bigl(M_{pq}^+\bigr)_{\text{new}} = \max\!\bigl(\bigl(M_{pq}^-\bigr)_{\text{new}},\; M_{pq}^+ + \Delta M_{pq}^+\bigr).$$
 
 2. **Exact $O(1)$ Coupled-Marginal & Reference-Shifted Central-Basis Update:**
    With fixed $(x_{\text{ref}}, y_{\text{ref}})$, let $\Delta w = \delta^+ - \delta^- \le 0$, $\tilde{x}_0 = x_0 - x_{\text{ref}}$, $\tilde{y}_0 = y_0 - y_{\text{ref}}$, and $c_{pq}(x_0, y_0) = \tilde{x}_0^p \tilde{y}_0^q$ for $p + q \in \{2, 3\}$:
 
-   $$\bigl(W_{x_0}\bigr)_{\text{new}} = W_{x_0} + \Delta w, \qquad \bigl(H_{y_0}\bigr)_{\text{new}} = H_{y_0} + \Delta w,$$
+   $$\bigl(W_{x_0}\bigr)_{\text{new}} = \max(0,\; W_{x_0} + \Delta w), \qquad \bigl(H_{y_0}\bigr)_{\text{new}} = \max(0,\; H_{y_0} + \Delta w),$$
 
-   $$\Delta \widetilde{M}_{pq}^- = \begin{cases} c_{pq}(x_0, y_0)\,\delta^-, & c_{pq}(x_0, y_0) \ge 0, \\ c_{pq}(x_0, y_0)\,\delta^+, & c_{pq}(x_0, y_0) < 0, \end{cases} \qquad \Delta \widetilde{M}_{pq}^+ = \begin{cases} c_{pq}(x_0, y_0)\,\delta^+, & c_{pq}(x_0, y_0) \ge 0, \\ c_{pq}(x_0, y_0)\,\delta^-, & c_{pq}(x_0, y_0) < 0. \end{cases}$$
+   $$\Delta \widetilde{M}_{pq}^- = \begin{cases} c_{pq}(x_0, y_0)\,\delta^-, & c_{pq}(x_0, y_0) \ge 0, \\ c_{pq}(x_0, y_0)\,\delta^+, & c_{pq}(x_0, y_0) < 0, \end{cases} \qquad \Delta \widetilde{M}_{pq}^+ = \begin{cases} c_{pq}(x_0, y_0)\,\delta^+, & c_{pq}(x_0, y_0) \ge 0, \\ c_{pq}(x_0, y_0)\,\delta^-, & c_{pq}(x_0, y_0) < 0, \end{cases}$$
 
-   For a multi-pixel region $R \subseteq \Omega$, these updates accumulate linearly over $(x_0, y_0) \in R \cap U$ in $O(|R \cap U|)$ time before re-evaluating $(\bar{x}^\pm, \bar{y}^\pm)$, $\mu_{pq}^\pm$, $\eta_{pq}^\pm$, $\phi_k^\pm$, and $D_j^\pm$ once per region step.
+   $$\bigl(\widetilde{M}_{pq}^-\bigr)_{\text{new}} = \widetilde{M}_{pq}^- + \Delta \widetilde{M}_{pq}^-, \qquad \bigl(\widetilde{M}_{pq}^+\bigr)_{\text{new}} = \max\!\bigl(\bigl(\widetilde{M}_{pq}^-\bigr)_{\text{new}},\; \widetilde{M}_{pq}^+ + \Delta \widetilde{M}_{pq}^+\bigr).$$
+
+   **Finite-precision crossover guard:** Clamping $W_{x_0} \leftarrow \max(0, W_{x_0})$, $H_{y_0} \leftarrow \max(0, H_{y_0})$, $M_{pq}^+ \leftarrow \max(M_{pq}^-, M_{pq}^+)$, and $\widetilde{M}_{pq}^+ \leftarrow \max(\widetilde{M}_{pq}^-, \widetilde{M}_{pq}^+)$ after pixel/region accumulation prevents separate upward/downward floating-point summation drift from producing negative marginals or inverted intervals ($a^- > a^+$) as $U_t \to \emptyset$ in both IEEE-754 `float64` and Phase 2 STM32H723ZGT6 `float32`. For a multi-pixel region $R \subseteq \Omega$, these updates accumulate linearly over $(x_0, y_0) \in R \cap U$ in $O(|R \cap U|)$ time before clamping and re-evaluating $(\bar{x}^\pm, \bar{y}^\pm)$, $\mu_{pq}^\pm$, $\eta_{pq}^\pm$, $\phi_k^\pm$, and $D_j^\pm$ once per region step.
 
 3. **Exact Per-Pixel Arithmetic Operation Counts (Phase 2 STM32H723ZGT6 Determinism):**
 
@@ -279,7 +281,7 @@ $$\delta^- = b^- - B^-(x_0, y_0) \ge 0, \qquad \delta^+ = b^+ - B^+(x_0, y_0) \l
 | **Subtotal: Marginals + 7 Shifted Central-Basis Intervals** | **$21$** | **$19$** | **$5$** | **$40$** | **$26$ (+ $5$ `VCMP`)** |
 | **Combined Full State Update (per resolved pixel)** | **$46$** | **$41$** | **$5$** | **$87$** | **$55$ (+ $5$ `VCMP`)** |
 
-*\*Note:* $\tilde{x}_0^2 \ge 0$ and $\tilde{y}_0^2 \ge 0$ are unconditionally non-negative and require $0$ sign comparisons; only the $5$ signed monomials ($\tilde{x}_0 \tilde{y}_0, \tilde{x}_0^3, \tilde{y}_0^3, \tilde{x}_0^2 \tilde{y}_0, \tilde{x}_0 \tilde{y}_0^2$) test $c_{pq} \ge 0$. If unshifted moments of order $p + q \in \{2, 3\}$ are not separately queried during inner-loop refinement (maintaining only $M_{00}^\pm, M_{10}^\pm, M_{01}^\pm$, marginals, and $\widetilde{M}_{pq}^\pm$), the combined update drops to **$52$ FLOPs + $5$ comparisons** ($33$ FPU arithmetic instructions) per resolved pixel.
+*\*Note:* $\tilde{x}_0^2 \ge 0$ and $\tilde{y}_0^2 \ge 0$ are unconditionally non-negative and require $0$ sign comparisons; only the $5$ signed monomials ($\tilde{x}_0 \tilde{y}_0, \tilde{x}_0^3, \tilde{y}_0^3, \tilde{x}_0^2 \tilde{y}_0, \tilde{x}_0 \tilde{y}_0^2$) test $c_{pq} \ge 0$. If unshifted moments of order $p + q \in \{2, 3\}$ are not separately queried during inner-loop refinement (maintaining only $M_{00}^\pm, M_{10}^\pm, M_{01}^\pm$, marginals, and $\widetilde{M}_{pq}^\pm$), the combined update drops to **$52$ FLOPs + $5$ comparisons** ($34$ FPU arithmetic instructions: $8$ for raw order $\le 1$ plus $26$ for marginals and shifted central basis, removing $7$ `VMUL` + $14$ `VFMA` = $21$ instructions from $55$) per resolved pixel.
 
 ---
 
@@ -358,6 +360,8 @@ For any $\epsilon > 0$:
 
 *Proof.* On $h > 0$, $\frac{d}{dh}\log_{10}(1 + h/\epsilon) = \frac{1}{(\epsilon + h)\ln 10}$; on $h < 0$, $\frac{d}{dh}[-\log_{10}(1 - h/\epsilon)] = \frac{1}{(\epsilon - h)\ln 10}$. Both one-sided limits and the difference quotient $\lim_{h \to 0} \psi_\epsilon(h)/h$ equal $\frac{1}{\epsilon \ln 10} > 0$. By the Intermediate Value Theorem and strict monotonicity, $\{\psi_\epsilon(h) \mid h \in [h_k^-, h_k^+]\} = [\psi_\epsilon(h_k^-), \psi_\epsilon(h_k^+)]$. $\blacksquare$
 
+> **Implementation Note for `#9` (`07_ubama_invariant_features.py`):** Evaluate $\psi_\epsilon(h) = \operatorname{sign}(h)\,\operatorname{log1p}(|h|/\epsilon) / \ln 10$ (returning $0.0$ when $h = 0$) to avoid catastrophic floating-point cancellation in $1 + |h|/\epsilon$ for tiny $|h| \ll 10^{-16}\epsilon$.
+
 ---
 
 ## 4. Adaptive Region Selection & Cost Criterion
@@ -385,22 +389,29 @@ implying non-increasing interval widths $w(I_{k+1}) \le w(I_k)$ for all moments 
 
 *Proof.* Pointwise $B_k^- \le B_{k+1}^- \le B_{k+1}^+ \le B_k^+$ implies $\mathcal{B}(B_{k+1}^-, B_{k+1}^+) \subseteq \mathcal{B}(B_k^-, B_k^+)$. Because raw moments (Proposition 2.1), coupled fractional-programming centroids (Theorem 2.2), and fixed-reference shifted moments $\widetilde{\mathbf{M}}_{pq}$ (Section 2.4) are exact range images over $\mathcal{B}$, shrinking $\mathcal{B}$ shrinks all three intervals by subset inclusion. Every subsequent central-moment, normalized-moment, Hu-polynomial, and $\psi_\epsilon$ expression is a composition of inclusion-isotonic operators from Sections 2.1 and 3.3, preserving subset inclusion end-to-end. $\blacksquare$
 
+#### $O(1)$ Running Monotonic Intersection Clamp (Finite-Precision Guarantee)
+In IEEE-754 floating-point arithmetic (`float64` and Cortex-M7 `float32`), 1-ULP non-associativity in incremental prefix/suffix ratios can perturb $[\hat{L}_{t+1}, \hat{U}_{t+1}]$ slightly near zero, where the large slope $\psi_\epsilon'(0) = \frac{1}{\epsilon \ln 10}$ ($\approx 4.34 \times 10^{11}$ at $\epsilon = 10^{-12}$) would otherwise amplify a 1-ULP centroid jitter into a multi-unit expansion of $[\phi_{k, t+1}^-, \phi_{k, t+1}^+]$. Because $\mathcal{B}(B_{t+1}^-, B_{t+1}^+) \subseteq \mathcal{B}(B_t^-, B_t^+)$ holds analytically at every clamped refinement step, the prior step's interval $[L_t, U_t]$ is itself a **proven sound enclosure** for $\mathcal{B}(B_{t+1}^-, B_{t+1}^+)$. Therefore, on every post-initialization refinement step $t \to t + 1$ (with $M_{00,t}^- > \epsilon_{00}$), UBAMA applies the $O(1)$ running monotonic intersection clamp to $[\bar{x}^\pm, \bar{y}^\pm]$, $[\phi_k^\pm]_{k=1}^7$, and $[D_j^\pm]_{j \in \mathcal{C}}$:
+
+$$L_{t+1} \leftarrow \min\bigl(U_t,\; \max(L_t, \hat{L}_{t+1})\bigr), \qquad U_{t+1} \leftarrow \max\bigl(L_{t+1},\; \min(U_t, \hat{U}_{t+1})\bigr).$$
+
+Intersecting $[\hat{L}_{t+1}, \hat{U}_{t+1}]$ with $[L_t, U_t]$ preserves 100% mathematical soundness while guaranteeing bit-exact monotonic contraction ($[L_{t+1}, U_{t+1}] \subseteq [L_t, U_t]$) and strict Corollary 5.3 equivalence between `UBAMA-V2` and `UBAMA-Full` in finite precision.
+
 ### 4.2 Cost-Aware Moment-Sensitivity Priority Score
 
 Not all uncertain pixels contribute equally to invariant-feature ambiguity: distant boundary pixels (polygon corners, star tips, occlusion edges) exert $O(\rho^2)$ and $O(\rho^3)$ leverage on second- and third-order central moments compared with near-centroid pixels.
 
-Let $A_{\text{ref}} = \max\!\bigl(1,\; \tfrac{1}{2}(M_{00}^- + M_{00}^+)\bigr)$ denote the characteristic foreground area and define the dimensionless squared radial leverage of pixel $(x, y)$ relative to $(x_{\text{ref}}, y_{\text{ref}})$:
+Let $A_{\text{ref}} = \max\!\bigl(1,\; \tfrac{1}{2}(M_{00, t_0}^- + M_{00, t_0}^+)\bigr)$ denote the characteristic foreground area—anchored **once** alongside $(x_{\text{ref}}, y_{\text{ref}})$ at the first non-degenerate step $t_0$ ($M_{00, t_0}^- > \epsilon_{00}$) so untouched candidate tiles never require rescoring across iterations—and define the dimensionless squared radial leverage of pixel $(x, y)$ relative to $(x_{\text{ref}}, y_{\text{ref}})$:
 
 $$\rho^2(x, y) = \frac{(x - x_{\text{ref}})^2 + (y - y_{\text{ref}})^2}{A_{\text{ref}}}.$$
 
 *(Note: Because $\widetilde{M}_{20}^+ - \widetilde{M}_{20}^- + \widetilde{M}_{02}^+ - \widetilde{M}_{02}^- = A_{\text{ref}} \sum_{x,y} \rho^2(x, y) w(x, y)$, the quantity $\rho^2(x, y) w(x, y) / A_{\text{ref}}$ is proportional to pixel $(x, y)$'s exact sensitivity contribution to the first Hu invariant width $h_1^+ - h_1^-$, while $\rho^3(x, y) w(x, y) / A_{\text{ref}}$ bounds its isotropic third-order normalized moment sensitivity.)*
 
 1. **Per-pixel moment-width sensitivity $\mathcal{I}(x, y)$:**
-   For fixed non-negative order weights $\alpha_0, \alpha_2, \alpha_3 \ge 0$ with $\alpha_0 + \alpha_2 + \alpha_3 > 0$ (canonical default $(\alpha_0, \alpha_2, \alpha_3) = (1, 1, 1)$; square-root-free embedded Cortex-M7 option $\alpha_3 = 0$),
+   For fixed order weights with **strict zeroth-order mass positivity $\alpha_0 > 0$** and $\alpha_2, \alpha_3 \ge 0$ (canonical default $(\alpha_0, \alpha_2, \alpha_3) = (1, 1, 1)$; square-root-free embedded Cortex-M7 option $(\alpha_0, \alpha_2, \alpha_3) = (1, 1, 0)$),
 
    $$\mathcal{I}(x, y) = w(x, y)\,\Bigl(\alpha_0 + \alpha_2\,\rho^2(x, y) + \alpha_3\,\bigl(\rho^2(x, y)\bigr)^{3/2}\Bigr), \qquad w(x, y) = B^+(x, y) - B^-(x, y).$$
 
-   Observe that $\mathcal{I}(x, y) \ge 0$, $\mathcal{I}(x, y) = 0 \iff (x, y) \notin U$, and $\mathcal{I}(x, y)$ is rotation- and scale-invariant.
+   Because $\alpha_0 > 0$ and $\rho^2(x, y) \ge 0$, the radial weight factor satisfies $\alpha_0 + \alpha_2 \rho^2 + \alpha_3 (\rho^2)^{3/2} \ge \alpha_0 > 0$ everywhere on $\Omega$ (including when $(x, y) = (x_{\text{ref}}, y_{\text{ref}}) \in U$ has $\rho^2 = 0$, where pixel mass still perturbs $M_{00}^\gamma$). Hence $\mathcal{I}(x, y) \ge 0$, $\mathcal{I}(x, y) = 0 \iff (x, y) \notin U$ holds unconditionally, and $\mathcal{I}(x, y)$ is rotation- and scale-invariant.
 
 2. **Region sensitivity & deterministic refinement cost $C(R)$:**
    For any candidate region $R \in \mathcal{R}$, its total expected uncertainty-reduction impact and computational evaluation cost are
@@ -422,7 +433,7 @@ $$\rho^2(x, y) = \frac{(x - x_{\text{ref}})^2 + (y - y_{\text{ref}})^2}{A_{\text
 ### 4.3 Deterministic Stopping Budget ($K_{\max}$) & Phase 2 Footprint Guarantees
 
 To ensure deterministic worst-case execution time (WCET) for real-time sorting on the Phase 2 **STM32H723ZGT6** (550 MHz Cortex-M7, 564 KB SRAM):
-- Refinement executes for at most $K_{\max} \in \mathbb{Z}_{\ge 0}$ region steps per frame **and** at most $N_{\max} \in \mathbb{Z}_{\ge 0}$ refined uncertain pixels per frame (e.g., $K_{\max}$ singleton pixels with $N_{\max} = K_{\max}$, or $K_{\max}$ tiles of size $s \times s$ with $N_{\max} = K_{\max} s^2$).
+- Refinement executes for at most $K_{\max} \in \mathbb{Z}_{\ge 0}$ region steps per frame **and** at most $N_{\max} \in \mathbb{Z}_{\ge 0}$ refined uncertain pixels per frame (e.g., $K_{\max}$ singleton pixels with $N_{\max} = K_{\max}$, or $K_{\max}$ tiles of size $s \times s$ with $N_{\max} = K_{\max} s^2$). Whenever a selected multi-pixel region $R_{t^*}$ has more uncertain pixels than the remaining pixel budget ($N_{\max} - N_{\text{refined}} < |R_{t^*} \cap U_t|$), pixels in $R_{t^*} \cap U_t$ are refined in deterministic row-major order ($y \cdot W + x$) up to $N_{\max} - N_{\text{refined}}$ and the pixel budget is then marked exhausted.
 - No dynamic memory allocation (`malloc`/unbounded lists) is required: $[B^-, B^+]$ (or packed 2-bit binary state `{00, 01, 11}` requiring only $2HW$ bits = $19.2\text{ KB}$ at $240 \times 320$), 1D marginals $W_x, H_y$, fixed tile score array $\mathcal{S}(R_1 \dots R_L)$, and the $17$ scalar moment intervals fit entirely in static SRAM buffers.
 - Worst-case incremental refinement arithmetic per frame is strictly upper-bounded by $87\,N_{\max} + K_{\max}\,O(W + H + M)$ FLOPs, where $M$ is the number of shape classes.
 
@@ -434,7 +445,7 @@ To ensure deterministic worst-case execution time (WCET) for real-time sorting o
 
 Let $\mathcal{C} = \{1, 2, \dots, M\}$ (or zero-indexed labels $\{0, \dots, M - 1\}$) denote the $M \ge 2$ target shape classes with trained prototype centroids $\{\mathbf{c}_j\}_{j \in \mathcal{C}} \subset \mathbb{R}^7$, where $\mathbf{c}_j = (c_{j,1}, \dots, c_{j,7})^\top$.
 
-*(Standardization Compatibility: If per-feature training-set standardization with mean $m_k$ and scale $\sigma_k > 0$ is enabled, define standardized prototypes $\hat{c}_{j,k} = (c_{j,k} - m_k)/\sigma_k$ and standardized feature intervals $[\hat{\phi}_k^-, \hat{\phi}_k^+] = [(\phi_k^- - m_k)/\sigma_k,\; (\phi_k^+ - m_k)/\sigma_k]$; since $\sigma_k > 0$, this affine scaling is strictly increasing and preserves hyper-rectangle soundness identically. In what follows, $(\boldsymbol{\phi}^\pm, \mathbf{c}_j)$ denotes the active comparison space.)*
+*(Shared Prototypes & Zero-Variance Standardization Contract: Across all progressive ablation variants `UBAMA-V0` through `UBAMA-Full`, prototypes $\{\mathbf{c}_j\}_{j \in \mathcal{C}}$ and optional per-feature training-set standardization parameters $(m_k, \sigma_k)$ are fitted identically on nominal `UBAMA-V0` point features from the training split. Whenever a feature has zero training variance—such as $h_7 \equiv 0$ on purely mirror-symmetric shape splits—its scale is floored to $\sigma_k \leftarrow 1$ so $\sigma_k > 0$ holds unconditionally. Standardized prototypes $\hat{c}_{j,k} = (c_{j,k} - m_k)/\sigma_k$ and standardized feature intervals $[\hat{\phi}_k^-, \hat{\phi}_k^+] = [(\phi_k^- - m_k)/\sigma_k,\; (\phi_k^+ - m_k)/\sigma_k]$ then apply a strictly increasing affine scaling that preserves hyper-rectangle soundness identically. In what follows, $(\boldsymbol{\phi}^\pm, \mathbf{c}_j)$ denotes the active comparison space.)*
 
 At refinement iteration $t \in \{0, \dots, K_{\max}\}$, the feature interval vector defines an axis-aligned hyper-rectangle
 
@@ -488,19 +499,19 @@ At each step $t = 0, 1, \dots, K_{\max}$:
 
 1. **Degenerate Mass Check:**
    - If $M_{00,t}^- \le \epsilon_{00}$:
-     - If $t < K_{\max}$, refined pixel count $< N_{\max}$, and $U_t \neq \emptyset$ ($M_{00,t}^+ > \epsilon_{00}$), select the highest-width uncertain region ($\alpha_2 = \alpha_3 = 0$, pure mass-recovery priority $\mathcal{I}(x, y) = w_t(x, y)$), refine it, update $M_{00}^\pm, M_{10}^\pm, M_{01}^\pm$, and advance $t \leftarrow t + 1$ (initializing $(x_{\text{ref}}, y_{\text{ref}})$ and $\widetilde{\mathbf{M}}_{pq}$ on the first step where $M_{00,t}^- > \epsilon_{00}$).
-     - Otherwise ($t = K_{\max}$, pixel budget exhausted, or $U_t = \emptyset$), terminate and return `REJECT`.
+     - If $t < K_{\max}$, refined pixel count $N_{\text{refined}} < N_{\max}$, $U_t \neq \emptyset$, **and** $M_{00,t}^+ > \epsilon_{00}$, select the highest-width uncertain region ($\alpha_0 = 1, \alpha_2 = \alpha_3 = 0$, pure mass-recovery priority $\mathcal{I}(x, y) = w_t(x, y)$), refine up to $N_{\max} - N_{\text{refined}}$ uncertain pixels in row-major order, update $M_{00}^\pm, M_{10}^\pm, M_{01}^\pm$ **and** marginals $W_x, H_y$ (plus unshifted $M_{pq}^\pm$ for $p + q \in \{2, 3\}$ if tracked) with Section 2.5 clamping, and advance $t \leftarrow t + 1$—initializing $(x_{\text{ref}}, y_{\text{ref}})$, $A_{\text{ref}}$, and $\widetilde{\mathbf{M}}_{pq}$ on the first step $t_0$ where $M_{00,t_0}^- > \epsilon_{00}$ (or initializing $W_x, H_y$ directly from $[B_{t_0}^-, B_{t_0}^+]$ at $t_0$ before Theorem 2.2).
+     - Otherwise ($t = K_{\max}$, $N_{\text{refined}} \ge N_{\max}$, $U_t = \emptyset$, or $M_{00,t}^+ \le \epsilon_{00}$), terminate and return `REJECT`.
 2. **Interval Moment, Feature & Distance Evaluation:**
-   - Given $M_{00,t}^- > \epsilon_{00}$, evaluate coupled centroid bounds $[\bar{x}_t^-, \bar{x}_t^+], [\bar{y}_t^-, \bar{y}_t^+]$ (Theorem 2.2), central-moment bounds $[\mu_{pq,t}^-, \mu_{pq,t}^+]$ (Section 2.4), scale-normalized bounds $[\eta_{pq,t}^-, \eta_{pq,t}^+]$ (Section 3.1), Hu bounds $[h_{k,t}^-, h_{k,t}^+]$ (Section 3.2), smooth-log bounds $[\phi_{k,t}^-, \phi_{k,t}^+]$ (Section 3.3), and prototype distance bounds $[D_{j,t}^-, D_{j,t}^+]$ (Section 5.1).
-3. **Early-Exit Certificate Check (enabled in `UBAMA-V1` at $t = 0$ and `UBAMA-Full` for all $0 \le t \le K_{\max}$; deferred until loop end in `UBAMA-V2`):**
-   - Let $c = \arg\min_{j \in \mathcal{C}} D_{j,t}^+$ (ties broken by smallest class index) and $D_{\text{rival}}^- = \min_{j \neq c} D_{j,t}^-$.
-   - If $D_{c,t}^+ < D_{\text{rival}}^-$, **return certified class $c$**.
+   - Given $M_{00,t}^- > \epsilon_{00}$, evaluate coupled centroid bounds $[\bar{x}_t^-, \bar{x}_t^+], [\bar{y}_t^-, \bar{y}_t^+]$ (Theorem 2.2), central-moment bounds $[\mu_{pq,t}^-, \mu_{pq,t}^+]$ via $I_{\text{ref}}$ (Section 2.4), scale-normalized bounds $[\eta_{pq,t}^-, \eta_{pq,t}^+]$ (Section 3.1), Hu bounds $[h_{k,t}^-, h_{k,t}^+]$ (Section 3.2), smooth-log bounds $[\phi_{k,t}^-, \phi_{k,t}^+]$ (Section 3.3), and prototype distance bounds $[D_{j,t}^-, D_{j,t}^+]$ (Section 5.1), applying the $O(1)$ running monotonic intersection clamp of Section 4.1 against step $t - 1$ whenever $t > t_0$ ($M_{00, t-1}^- > \epsilon_{00}$).
+3. **Early-Exit Certificate Check (enabled in `UBAMA-V1` at $t = 0$, in `UBAMA-Full` for all $0 \le t \le K_{\max}$, and in `UBAMA-V2` whenever the Step 4 termination predicate holds—not solely when $t = K_{\max}$):**
+   - Let $\text{is\_terminal} \equiv \bigl(t = K_{\max}\bigr) \lor \bigl(N_{\text{refined}} \ge N_{\max}\bigr) \lor \bigl(U_t = \emptyset\bigr) \lor \bigl(\neg \exists R \in \mathcal{R}: \mathcal{I}_t(R) > 0\bigr)$.
+   - When active (`UBAMA-V1`, `UBAMA-Full`, or `UBAMA-V2` with $\text{is\_terminal} = \text{True}$), let $c = \arg\min_{j \in \mathcal{C}} D_{j,t}^+$ (ties broken by smallest class index) and $D_{\text{rival}}^- = \min_{j \neq c} D_{j,t}^-$; if $D_{c,t}^+ < D_{\text{rival}}^-$, **return certified class $c$**.
 4. **Termination / Safe Rejection Rule:**
-   - If $t = K_{\max}$, refined pixel count $\ge N_{\max}$, or no active uncertain region remains ($U_t = \emptyset$):
-     - Note that when $U_t = \emptyset$ and $M_{00,t}^- > \epsilon_{00}$, all intervals have collapsed to exact points ($D_{j,t}^- = D_{j,t}^+ = \|\boldsymbol{\phi} - \mathbf{c}_j\|_2^2$), so Step 3 already certified $c$ unless two or more prototypes tie at the exact minimum distance ($D_{c,t}^+ = D_{\text{rival}}^-$).
+   - If $\text{is\_terminal}$ holds ($t = K_{\max}$, refined pixel count $N_{\text{refined}} \ge N_{\max}$, $U_t = \emptyset$, or no active region satisfies $\mathcal{I}_t(R) > 0$):
+     - Note that when $U_t = \emptyset$ and $M_{00,t}^- > \epsilon_{00}$, all intervals have collapsed to exact points ($D_{j,t}^- = D_{j,t}^+ = \|\boldsymbol{\phi} - \mathbf{c}_j\|_2^2$), so Step 3 already certified $c$ (including in `UBAMA-V2`) unless two or more prototypes tie at the exact minimum distance ($D_{c,t}^+ = D_{\text{rival}}^-$).
      - Because ambiguity remains uncertified within the deterministic budget, **return `REJECT`**.
-5. **Adaptive Refinement Step ($t < K_{\max}$ and $U_t \neq \emptyset$):**
-   - Select $R_{t^*} = \arg\max_{R \in \mathcal{R},\, \mathcal{I}_t(R) > 0} \mathcal{S}_t(R)$ with row-major tie-breaking (Section 4.2), apply clamped local refinement (Section 4.1), execute $O(|R_{t^*} \cap U_t|)$ incremental moment updates (Section 2.5), and advance $t \leftarrow t + 1$.
+5. **Adaptive Refinement Step ($\neg\text{is\_terminal}$, so $t < K_{\max}$, $N_{\text{refined}} < N_{\max}$, and $\exists R \in \mathcal{R}$ with $\mathcal{I}_t(R) > 0$):**
+   - Select $R_{t^*} = \arg\max_{R \in \mathcal{R},\, \mathcal{I}_t(R) > 0} \mathcal{S}_t(R)$ with row-major tie-breaking (Section 4.2), apply clamped local refinement (Section 4.1) to the pixels of $R_{t^*} \cap U_t$ (truncated in deterministic row-major order to $N_{\max} - N_{\text{refined}}$ pixels if $|R_{t^*} \cap U_t| > N_{\max} - N_{\text{refined}}$), execute $O(1)$-per-pixel clamped incremental moment updates (Section 2.5), increment $N_{\text{refined}}$, and advance $t \leftarrow t + 1$.
 
 ### 5.4 Numerical Fuzz-Test Soundness Contract (Mandatory for Issues `#8`–`#12`)
 
@@ -509,15 +520,21 @@ Every implementation module (`06_ubama_bounded_moments.py` through `10_ubama_com
 1. **Universal Realization Containment ($N \ge 500$ Realizations):**
    For representative bounded masks $[B^-, B^+]$ with $M_{00}^- > \epsilon_{00}$ (spanning clean, rotated, noisy, off-center, symmetric zero-crossing, binary $B^\pm \in \{0, 1\}$, and continuous soft $B^\pm \in [0, 1]$ test cases), draw $N \ge 500$ deterministic pseudo-random realizations $B^{(n)} \in \mathcal{B}(B^-, B^+)$ ($n = 1, \dots, N$), mixing independent continuous draws $B^{(n)}(x, y) \sim \mathrm{Uniform}\bigl(B^-(x, y), B^+(x, y)\bigr)$ and extremal binary vertex draws $B^{(n)}(x, y) \in \{B^-(x, y), B^+(x, y)\}$. For **100% of realizations** ($0$ violations permitted), every true scalar quantity $v(B^{(n)}) \in \{M_{pq}, \bar{x}, \bar{y}, \mu_{pq}, \eta_{pq}, h_k, \phi_k, D_j\}$ must lie inside its computed interval $[L, U]$ up to IEEE-754 `float64` tolerance $\tau = 10^{-12}$:
 
-   $$L - \tau_{\text{eff}}(L, U) \le v\bigl(B^{(n)}\bigr) \le U + \tau_{\text{eff}}(L, U), \qquad \tau_{\text{eff}}(L, U) = 10^{-12} \cdot \max(1,\; |L|,\; |U|).$$
+   $$L - \tau_{\text{eff}} \le v\bigl(B^{(n)}\bigr) \le U + \tau_{\text{eff}},$$
 
-   *(Note: For normalized quantities $\bar{x}, \bar{y}, \eta_{pq}, h_k, \phi_k, D_j$ of magnitude $\le 1$, $\tau_{\text{eff}} = 10^{-12}$ is a strict absolute tolerance of $10^{-12}$, while scaling by $\max(1, |L|, |U|)$ accounts for floating-point ULP scale on large unnormalized third-order pixel sums $M_{30}, \mu_{30} \sim W^3 H W$.)*
+   where the effective tolerance is
+
+   $$\tau_{\text{eff}}(\mu_{pq}) = 10^{-12} \cdot \max\Bigl(1,\; |L|,\; |U|,\; M_{00}^+ \cdot \bigl(\max(W, H)\bigr)^{p+q}\Bigr) \qquad \text{for unnormalized central moments } \mu_{pq}\; (p + q \in \{2, 3\}),$$
+
+   $$\tau_{\text{eff}}(L, U) = 10^{-12} \cdot \max(1,\; |L|,\; |U|) \qquad \text{for } M_{pq},\; \bar{x},\; \bar{y},\; \eta_{pq},\; h_k,\; \phi_k,\; D_j.$$
+
+   *(Note: For normalized/dimensionless quantities $\bar{x}, \bar{y}, \eta_{pq}, h_k, \phi_k, D_j$, $\tau_{\text{eff}}(L, U)$ enforces a strict relative/absolute tolerance of $10^{-12}$, whereas including the dimensional scale $M_{00}^+ \cdot (\max(W, H))^{p+q}$ in $\tau_{\text{eff}}(\mu_{pq})$ accounts for floating-point centroid-subtraction ULP residuals $\sim \varepsilon_{\text{mach}} \bar{x} \mu_{02}$ when odd or mixed central moments of symmetric/collinear off-origin shapes cancel analytically to $[L, U] = [0, 0]$.)*
 
 2. **Zero-Uncertainty Degeneracy Exactness ($B^- = B^+$):**
    Whenever $B^-(x, y) = B^+(x, y) = B(x, y)$ everywhere ($U = \emptyset$, $M_{00} > \epsilon_{00}$), every computed interval $[L, U]$ must collapse to the exact classical scalar $v(B)$ with $|L - v(B)| \le \tau_{\text{eff}}$ and $|U - v(B)| \le \tau_{\text{eff}}$.
 
 3. **Incremental Update Equivalence & Monotonic Contraction (`#8`, `#10`):**
-   Across any sequence of valid clamped pixel/region refinements $[B_0^-, B_0^+] \sqsupseteq [B_1^-, B_1^+] \sqsupseteq \dots \sqsupseteq [B_T^-, B_T^+]$, incrementally maintained moments and downstream bounds (with fixed $(x_{\text{ref}}, y_{\text{ref}})$) must match full-frame recomputation within $\tau_{\text{eff}}$ at every step $t$ and satisfy $L_{t+1} \ge L_t - \tau_{\text{eff}}$ and $U_{t+1} \le U_t + \tau_{\text{eff}}$.
+   Across any sequence of valid clamped pixel/region refinements $[B_0^-, B_0^+] \sqsupseteq [B_1^-, B_1^+] \sqsupseteq \dots \sqsupseteq [B_T^-, B_T^+]$, incrementally maintained moments and downstream bounds (with fixed $(x_{\text{ref}}, y_{\text{ref}})$ and Section 4.1's $O(1)$ running monotonic intersection clamp) must match full-frame recomputation within $\tau_{\text{eff}}$ at every step $t$ and satisfy $L_{t+1} \ge L_t - \tau_{\text{eff}}$ and $U_{t+1} \le U_t + \tau_{\text{eff}}$ (with exact bit-level $L_{t+1} \ge L_t$ and $U_{t+1} \le U_t$ on clamped $[\bar{x}^\pm, \bar{y}^\pm]$, $[\phi_k^\pm]$, and $[D_j^\pm]$).
 
 4. **Certified Early-Exit Soundness (`#11`, `#12`):**
    Whenever the classifier emits a non-`REJECT` class $c$ via Theorem 5.2 on $[B_t^-, B_t^+]$, **100% of $N \ge 500$ random realizations** $B^{(n)} \in \mathcal{B}(B_t^-, B_t^+)$ must satisfy $\arg\min_{j \in \mathcal{C}} \|\boldsymbol{\phi}(B^{(n)}) - \mathbf{c}_j\|_2^2 = c$.
