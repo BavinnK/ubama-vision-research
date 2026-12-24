@@ -125,18 +125,22 @@ def _is_real_scalar(value: Any) -> bool:
         return False
     if isinstance(value, (int, float)):
         return True
-    if np is not None and isinstance(value, np.number):
+    if np is not None and isinstance(value, (np.integer, np.floating)):
         return True
     return False
 
 
 def _validate_finite_float(value: Any, name: str) -> float:
-    """Coerce a numeric non-boolean scalar to a finite Python ``float``."""
+    """Coerce a real non-boolean numeric scalar to a finite Python ``float``."""
     if _is_bool_scalar(value):
         raise ValueError(f"{name} must be a finite real number, not bool ({value!r}).")
+    if isinstance(value, complex) or (np is not None and isinstance(value, np.complexfloating)):
+        raise ValueError(f"{name} must be a finite real number, not complex ({value!r}).")
+    if not _is_real_scalar(value):
+        raise ValueError(f"{name} must be a finite real number, got {value!r}.")
     try:
         fval = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{name} must be a finite real number, got {value!r}.") from exc
     if not math.isfinite(fval):
         raise ValueError(f"{name} must be finite, got {value!r}.")
@@ -317,7 +321,7 @@ class Interval:
         if isinstance(other, Interval):
             return interval_mul(self, other)
         if _is_real_scalar(other):
-            return interval_scale(float(other), self)
+            return interval_scale(_validate_finite_float(other, "scalar"), self)
         return NotImplemented
 
     def __rmul__(self, other: object) -> Interval:
@@ -498,8 +502,13 @@ def interval_pow_pos(
         raise ValueError(f"exponent must be strictly positive, got {exponent!r}.")
     if a.lo < 0.0:
         raise ValueError(f"interval_pow_pos requires a.lo >= 0, got {a!r}.")
-    lo = a.lo**gamma
-    hi = a.hi**gamma
+    try:
+        lo = a.lo**gamma
+        hi = a.hi**gamma
+    except OverflowError as exc:
+        raise ValueError(
+            f"interval_pow_pos result must be finite, got overflow for {a!r} ** {gamma!r}."
+        ) from exc
     _record_ops(op_counter, flops=2)
     return Interval(lo, max(lo, hi))
 
@@ -1703,16 +1712,25 @@ def diff_mask_pixels(
     new_mask: BoundedMaskLike,
     coords: Iterable[tuple[int, int]],
 ) -> list[PixelUpdate]:
-    """Extract ``(x, y, old_lo, old_hi, new_lo, new_hi)`` updates for ``coords``."""
+    """Extract unique ``(x, y, old_lo, old_hi, new_lo, new_hi)`` updates for ``coords``.
+
+    Deduplicates validated ``(x, y)`` coordinates while preserving first-seen
+    deterministic order so repeated coordinates never emit duplicate updates.
+    """
     height, width = int(old_mask.height), int(old_mask.width)
     if (int(new_mask.height), int(new_mask.width)) != (height, width):
         raise ValueError(
             f"Mask shape mismatch: {(height, width)} vs {(new_mask.height, new_mask.width)}."
         )
+    seen_coords: set[tuple[int, int]] = set()
     updates: list[PixelUpdate] = []
     for x_raw, y_raw in coords:
         x = _validate_int_coord(x_raw, width, "x")
         y = _validate_int_coord(y_raw, height, "y")
+        coord = (x, y)
+        if coord in seen_coords:
+            continue
+        seen_coords.add(coord)
         old_lo = float(old_mask.b_minus[y, x])
         old_hi = float(old_mask.b_plus[y, x])
         new_lo = float(new_mask.b_minus[y, x])
@@ -2326,15 +2344,28 @@ class BoundedMomentState:
         *,
         recompute_derived: bool = True,
     ) -> BoundedMomentState:
-        """Apply batched ``O(|updates|)`` incremental updates, recomputing derived bounds once."""
+        """Apply batched ``O(|updates|)`` incremental updates, recomputing derived bounds once.
+
+        Validates every entry atomically before mutating state and rejects
+        duplicate ``(x, y)`` coordinates within the same batch.
+        """
         validated: list[PixelUpdate] = []
+        seen_coords: set[tuple[int, int]] = set()
         for entry in updates:
             if not isinstance(entry, tuple) or len(entry) != 6:
                 raise ValueError(
                     "Each update must be a 6-tuple (x, y, old_lo, old_hi, new_lo, new_hi), "
                     f"got {entry!r}."
                 )
-            validated.append(self._validate_pixel_update(*entry))
+            item = self._validate_pixel_update(*entry)
+            coord = (item[0], item[1])
+            if coord in seen_coords:
+                raise ValueError(
+                    f"Duplicate pixel coordinate {coord} in update_pixels batch; "
+                    "each (x, y) coordinate may appear at most once per batch."
+                )
+            seen_coords.add(coord)
+            validated.append(item)
 
         if not validated:
             return self
