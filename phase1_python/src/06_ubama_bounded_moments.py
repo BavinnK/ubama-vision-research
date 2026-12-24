@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import array
 import math
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
@@ -116,6 +116,16 @@ def _is_bool_scalar(value: Any) -> bool:
     if isinstance(value, bool):
         return True
     if np is not None and isinstance(value, np.bool_):
+        return True
+    return False
+
+
+def _is_real_scalar(value: Any) -> bool:
+    if _is_bool_scalar(value):
+        return False
+    if isinstance(value, (int, float)):
+        return True
+    if np is not None and isinstance(value, np.number):
         return True
     return False
 
@@ -281,7 +291,7 @@ class Interval:
     def __add__(self, other: object) -> Interval:
         if isinstance(other, Interval):
             return interval_add(self, other)
-        if not _is_bool_scalar(other) and isinstance(other, (int, float)):
+        if _is_real_scalar(other):
             v = _validate_finite_float(other, "scalar")
             return Interval(self.lo + v, self.hi + v)
         return NotImplemented
@@ -292,13 +302,13 @@ class Interval:
     def __sub__(self, other: object) -> Interval:
         if isinstance(other, Interval):
             return interval_sub(self, other)
-        if not _is_bool_scalar(other) and isinstance(other, (int, float)):
+        if _is_real_scalar(other):
             v = _validate_finite_float(other, "scalar")
             return Interval(self.lo - v, self.hi - v)
         return NotImplemented
 
     def __rsub__(self, other: object) -> Interval:
-        if not _is_bool_scalar(other) and isinstance(other, (int, float)):
+        if _is_real_scalar(other):
             v = _validate_finite_float(other, "scalar")
             return Interval(v - self.hi, v - self.lo)
         return NotImplemented
@@ -306,9 +316,7 @@ class Interval:
     def __mul__(self, other: object) -> Interval:
         if isinstance(other, Interval):
             return interval_mul(self, other)
-        if not _is_bool_scalar(other) and isinstance(other, (int, float)):
-            return interval_scale(float(other), self)
-        if np is not None and isinstance(other, np.number) and not isinstance(other, np.bool_):
+        if _is_real_scalar(other):
             return interval_scale(float(other), self)
         return NotImplemented
 
@@ -318,7 +326,7 @@ class Interval:
     def __truediv__(self, other: object) -> Interval:
         if isinstance(other, Interval):
             return interval_div_pos(self, other)
-        if not _is_bool_scalar(other) and isinstance(other, (int, float)):
+        if _is_real_scalar(other):
             s = _validate_finite_float(other, "divisor")
             if s == 0.0:
                 raise ValueError("Cannot divide an interval by zero.")
@@ -329,8 +337,6 @@ class Interval:
                 lo = self.hi / s
                 hi = self.lo / s
             return Interval(lo, max(lo, hi))
-        if np is not None and isinstance(other, np.number) and not isinstance(other, np.bool_):
-            return self.__truediv__(float(other))
         return NotImplemented
 
 
@@ -824,6 +830,7 @@ def _compute_raw_moments_from_extracted(
     _record_ops(
         op_counter,
         flops=2 * (7 * n_px + 16 * height) + 2 * width + 2 * height,
+        int_ops=2 * n_px,
         comparisons=len(RAW_MOMENT_ORDERS),
         memory_reads=2 * n_px,
         memory_writes=2 * len(RAW_MOMENT_ORDERS),
@@ -886,6 +893,7 @@ def _compute_marginals_from_extracted(
     _record_ops(
         op_counter,
         flops=3 * n_px,
+        int_ops=n_px,
         comparisons=width + height,
         memory_reads=2 * n_px,
         memory_writes=width + height,
@@ -987,6 +995,7 @@ def _compute_coupled_centroid_unchecked(
     _record_ops(
         op_counter,
         flops=8 * (width + height) + 4,
+        int_ops=2 * (width + height),
         comparisons=2 * (width + height) + 12,
         memory_reads=2 * (width + height),
         memory_writes=4,
@@ -1031,3 +1040,1347 @@ def compute_coupled_centroid_bounds(
     w_clean = [_validate_non_negative_float(v, "w_x") for v in w_x]
     h_clean = [_validate_non_negative_float(v, "h_y") for v in h_y]
     return _compute_coupled_centroid_unchecked(m00_lo, m10_lo, m01_lo, w_clean, h_clean, op_counter)
+
+
+# ---------------------------------------------------------------------------
+# Stage 4: Reference-Shifted (I_ref) & Pixel-Level (I_pix) Central Moments
+# ---------------------------------------------------------------------------
+
+
+def _shifted_moments_numpy(
+    lo_arr: Any,
+    hi_arr: Any,
+    x_ref: float,
+    y_ref: float,
+) -> dict[tuple[int, int], Interval]:
+    assert np is not None
+    height, width = int(lo_arr.shape[0]), int(lo_arr.shape[1])
+
+    tx = np.arange(width, dtype=np.float64) - x_ref
+    tx2 = tx * tx
+    tx3 = tx2 * tx
+    tx_pos = np.where(tx >= 0.0, tx, 0.0)
+    tx_neg = np.where(tx < 0.0, tx, 0.0)
+    tx3_pos = np.where(tx >= 0.0, tx3, 0.0)
+    tx3_neg = np.where(tx < 0.0, tx3, 0.0)
+
+    ty = np.arange(height, dtype=np.float64) - y_ref
+    ty2 = ty * ty
+    ty3 = ty2 * ty
+    ty_pos = np.where(ty >= 0.0, ty, 0.0)
+    ty_neg = np.where(ty < 0.0, ty, 0.0)
+    ty3_pos = np.where(ty >= 0.0, ty3, 0.0)
+    ty3_neg = np.where(ty < 0.0, ty3, 0.0)
+
+    r_lo = lo_arr.sum(axis=1)
+    r_hi = hi_arr.sum(axis=1)
+    c_lo = lo_arr.sum(axis=0)
+    c_hi = hi_arr.sum(axis=0)
+
+    q_lo = lo_arr @ tx2
+    q_hi = hi_arr @ tx2
+    p_lo = (lo_arr @ tx_pos) + (hi_arr @ tx_neg)
+    p_hi = (hi_arr @ tx_pos) + (lo_arr @ tx_neg)
+
+    raw_pairs: dict[tuple[int, int], tuple[float, float]] = {
+        (2, 0): (float(q_lo.sum()), float(q_hi.sum())),
+        (0, 2): (float(ty2 @ r_lo), float(ty2 @ r_hi)),
+        (1, 1): (
+            float((ty_pos @ p_lo) + (ty_neg @ p_hi)),
+            float((ty_pos @ p_hi) + (ty_neg @ p_lo)),
+        ),
+        (3, 0): (
+            float((tx3_pos @ c_lo) + (tx3_neg @ c_hi)),
+            float((tx3_pos @ c_hi) + (tx3_neg @ c_lo)),
+        ),
+        (0, 3): (
+            float((ty3_pos @ r_lo) + (ty3_neg @ r_hi)),
+            float((ty3_pos @ r_hi) + (ty3_neg @ r_lo)),
+        ),
+        (2, 1): (
+            float((ty_pos @ q_lo) + (ty_neg @ q_hi)),
+            float((ty_pos @ q_hi) + (ty_neg @ q_lo)),
+        ),
+        (1, 2): (float(ty2 @ p_lo), float(ty2 @ p_hi)),
+    }
+    return {
+        key: Interval(lv, lv if hv < lv else hv) for key, (lv, hv) in raw_pairs.items()
+    }
+
+
+def _shifted_moments_stdlib(
+    lo_buf: array.array,
+    hi_buf: array.array,
+    height: int,
+    width: int,
+    x_ref: float,
+    y_ref: float,
+) -> dict[tuple[int, int], Interval]:
+    tx = [float(x) - x_ref for x in range(width)]
+    tx2 = [v * v for v in tx]
+    tx3 = [v2 * v for v2, v in zip(tx2, tx, strict=True)]
+
+    c_lo = [0.0] * width
+    c_hi = [0.0] * width
+
+    m20_lo = 0.0
+    m20_hi = 0.0
+    m02_lo = 0.0
+    m02_hi = 0.0
+    m11_lo = 0.0
+    m11_hi = 0.0
+    m03_lo = 0.0
+    m03_hi = 0.0
+    m21_lo = 0.0
+    m21_hi = 0.0
+    m12_lo = 0.0
+    m12_hi = 0.0
+
+    for y in range(height):
+        row_base = y * width
+        r_lo = 0.0
+        r_hi = 0.0
+        q_lo = 0.0
+        q_hi = 0.0
+        p_lo = 0.0
+        p_hi = 0.0
+        for x in range(width):
+            bl = lo_buf[row_base + x]
+            bh = hi_buf[row_base + x]
+            r_lo += bl
+            r_hi += bh
+            c_lo[x] += bl
+            c_hi[x] += bh
+            t2 = tx2[x]
+            q_lo += t2 * bl
+            q_hi += t2 * bh
+            t1 = tx[x]
+            if t1 >= 0.0:
+                p_lo += t1 * bl
+                p_hi += t1 * bh
+            else:
+                p_lo += t1 * bh
+                p_hi += t1 * bl
+
+        ty = float(y) - y_ref
+        ty2 = ty * ty
+        ty3 = ty2 * ty
+
+        m20_lo += q_lo
+        m20_hi += q_hi
+        m02_lo += ty2 * r_lo
+        m02_hi += ty2 * r_hi
+        m12_lo += ty2 * p_lo
+        m12_hi += ty2 * p_hi
+        if ty >= 0.0:
+            m11_lo += ty * p_lo
+            m11_hi += ty * p_hi
+            m03_lo += ty3 * r_lo
+            m03_hi += ty3 * r_hi
+            m21_lo += ty * q_lo
+            m21_hi += ty * q_hi
+        else:
+            m11_lo += ty * p_hi
+            m11_hi += ty * p_lo
+            m03_lo += ty3 * r_hi
+            m03_hi += ty3 * r_lo
+            m21_lo += ty * q_hi
+            m21_hi += ty * q_lo
+
+    m30_lo = 0.0
+    m30_hi = 0.0
+    for x in range(width):
+        t3 = tx3[x]
+        if tx[x] >= 0.0:
+            m30_lo += t3 * c_lo[x]
+            m30_hi += t3 * c_hi[x]
+        else:
+            m30_lo += t3 * c_hi[x]
+            m30_hi += t3 * c_lo[x]
+
+    raw_pairs: dict[tuple[int, int], tuple[float, float]] = {
+        (2, 0): (m20_lo, m20_hi),
+        (0, 2): (m02_lo, m02_hi),
+        (1, 1): (m11_lo, m11_hi),
+        (3, 0): (m30_lo, m30_hi),
+        (0, 3): (m03_lo, m03_hi),
+        (2, 1): (m21_lo, m21_hi),
+        (1, 2): (m12_lo, m12_hi),
+    }
+    return {
+        key: Interval(lv, lv if hv < lv else hv) for key, (lv, hv) in raw_pairs.items()
+    }
+
+
+def _compute_shifted_moments_from_extracted(
+    lo_data: Any,
+    hi_data: Any,
+    height: int,
+    width: int,
+    x_ref: float,
+    y_ref: float,
+    op_counter: OpCounterLike | None,
+) -> dict[tuple[int, int], Interval]:
+    if np is not None:
+        out = _shifted_moments_numpy(lo_data, hi_data, x_ref, y_ref)
+    else:
+        out = _shifted_moments_stdlib(lo_data, hi_data, height, width, x_ref, y_ref)
+
+    n_px = height * width
+    _record_ops(
+        op_counter,
+        flops=12 * n_px + 25 * height + 7 * width,
+        int_ops=n_px + height + width,
+        comparisons=n_px + height + width + len(CENTRAL_MOMENT_ORDERS),
+        memory_reads=2 * n_px,
+        memory_writes=2 * len(CENTRAL_MOMENT_ORDERS),
+    )
+    return out
+
+
+def compute_shifted_moments(
+    mask_or_b_minus: Any,
+    b_plus: Any | None = None,
+    *,
+    x_ref: float,
+    y_ref: float,
+    op_counter: OpCounterLike | None = None,
+) -> dict[tuple[int, int], Interval]:
+    """Compute exact reference-shifted moments ``M_tilde_pq`` (Section 2.4).
+
+    Evaluates ``sum(max(c_pq, 0) B^- + min(c_pq, 0) B^+)`` and its upper dual
+    for ``c_pq(x, y) = (x - x_ref)^p (y - y_ref)^q`` over all 7 orders
+    ``p + q in {2, 3}``.
+    """
+    xr = _validate_finite_float(x_ref, "x_ref")
+    yr = _validate_finite_float(y_ref, "y_ref")
+    lo_data, hi_data, height, width, _ = _extract_bounds_pair(
+        mask_or_b_minus, b_plus, op_counter=op_counter
+    )
+    return _compute_shifted_moments_from_extracted(
+        lo_data, hi_data, height, width, xr, yr, op_counter
+    )
+
+
+def compute_reference_central_moments(
+    m00: Interval,
+    shifted_moments: Mapping[tuple[int, int], Interval],
+    centroid: tuple[Interval, Interval],
+    x_ref: float,
+    y_ref: float,
+    *,
+    op_counter: OpCounterLike | None = None,
+) -> dict[tuple[int, int], Interval]:
+    """Evaluate fixed-reference central-moment enclosure ``I_ref(mu_pq)`` (Section 2.4).
+
+    Implements the locked default central-moment architecture (``ADR-0001``,
+    ``ADR-0005``) using the exact binomial shift identities around ``(x_ref, y_ref)``
+    and clamping both endpoints of ``mu_20`` and ``mu_02`` to ``[0, inf)``.
+    """
+    if m00.lo < 0.0:
+        raise ValueError(f"m00 must be non-negative, got {m00!r}.")
+    xr = _validate_finite_float(x_ref, "x_ref")
+    yr = _validate_finite_float(y_ref, "y_ref")
+    x_bar, y_bar = centroid
+
+    dx = Interval(x_bar.lo - xr, x_bar.hi - xr)
+    dy = Interval(y_bar.lo - yr, y_bar.hi - yr)
+    _record_ops(op_counter, flops=4)
+
+    dx2 = interval_sq(dx, op_counter=op_counter)
+    dy2 = interval_sq(dy, op_counter=op_counter)
+    dx3 = interval_cube(dx, op_counter=op_counter)
+    dy3 = interval_cube(dy, op_counter=op_counter)
+
+    sm20 = shifted_moments[(2, 0)]
+    sm02 = shifted_moments[(0, 2)]
+    sm11 = shifted_moments[(1, 1)]
+    sm30 = shifted_moments[(3, 0)]
+    sm03 = shifted_moments[(0, 3)]
+    sm21 = shifted_moments[(2, 1)]
+    sm12 = shifted_moments[(1, 2)]
+
+    # mu_20 = (M_tilde_20 - sq(dx) *+ M_00) intersect [0, inf)
+    mu20 = clamp_nonneg(
+        interval_sub(
+            sm20,
+            interval_mul_nonneg(dx2, m00, op_counter=op_counter),
+            op_counter=op_counter,
+        ),
+        op_counter=op_counter,
+    )
+
+    # mu_02 = (M_tilde_02 - sq(dy) *+ M_00) intersect [0, inf)
+    mu02 = clamp_nonneg(
+        interval_sub(
+            sm02,
+            interval_mul_nonneg(dy2, m00, op_counter=op_counter),
+            op_counter=op_counter,
+        ),
+        op_counter=op_counter,
+    )
+
+    # mu_11 = M_tilde_11 - ((dx * dy) *+ M_00)
+    dx_dy = interval_mul(dx, dy, op_counter=op_counter)
+    mu11 = interval_sub(
+        sm11,
+        interval_mul_nonneg(dx_dy, m00, op_counter=op_counter),
+        op_counter=op_counter,
+    )
+
+    # mu_30 = M_tilde_30 - 3 * (dx * M_tilde_20) + 2 * (cube(dx) *+ M_00)
+    dx_sm20 = (
+        interval_mul_nonneg(dx, sm20, op_counter=op_counter)
+        if sm20.lo >= 0.0
+        else interval_mul(dx, sm20, op_counter=op_counter)
+    )
+    mu30 = interval_add(
+        interval_sub(
+            sm30,
+            interval_scale(3.0, dx_sm20, op_counter=op_counter),
+            op_counter=op_counter,
+        ),
+        interval_scale(
+            2.0,
+            interval_mul_nonneg(dx3, m00, op_counter=op_counter),
+            op_counter=op_counter,
+        ),
+        op_counter=op_counter,
+    )
+
+    # mu_03 = M_tilde_03 - 3 * (dy * M_tilde_02) + 2 * (cube(dy) *+ M_00)
+    dy_sm02 = (
+        interval_mul_nonneg(dy, sm02, op_counter=op_counter)
+        if sm02.lo >= 0.0
+        else interval_mul(dy, sm02, op_counter=op_counter)
+    )
+    mu03 = interval_add(
+        interval_sub(
+            sm03,
+            interval_scale(3.0, dy_sm02, op_counter=op_counter),
+            op_counter=op_counter,
+        ),
+        interval_scale(
+            2.0,
+            interval_mul_nonneg(dy3, m00, op_counter=op_counter),
+            op_counter=op_counter,
+        ),
+        op_counter=op_counter,
+    )
+
+    # mu_21 = M_tilde_21 - 2*(dx * M_tilde_11) - (dy * M_tilde_20) + 2*((dy *+ sq(dx)) *+ M_00)
+    dx_sm11 = interval_mul(dx, sm11, op_counter=op_counter)
+    dy_sm20 = (
+        interval_mul_nonneg(dy, sm20, op_counter=op_counter)
+        if sm20.lo >= 0.0
+        else interval_mul(dy, sm20, op_counter=op_counter)
+    )
+    dy_dx2 = interval_mul_nonneg(dy, dx2, op_counter=op_counter)
+    mu21 = interval_add(
+        interval_sub(
+            interval_sub(
+                sm21,
+                interval_scale(2.0, dx_sm11, op_counter=op_counter),
+                op_counter=op_counter,
+            ),
+            dy_sm20,
+            op_counter=op_counter,
+        ),
+        interval_scale(
+            2.0,
+            interval_mul_nonneg(dy_dx2, m00, op_counter=op_counter),
+            op_counter=op_counter,
+        ),
+        op_counter=op_counter,
+    )
+
+    # mu_12 = M_tilde_12 - 2*(dy * M_tilde_11) - (dx * M_tilde_02) + 2*((dx *+ sq(dy)) *+ M_00)
+    dy_sm11 = interval_mul(dy, sm11, op_counter=op_counter)
+    dx_sm02 = (
+        interval_mul_nonneg(dx, sm02, op_counter=op_counter)
+        if sm02.lo >= 0.0
+        else interval_mul(dx, sm02, op_counter=op_counter)
+    )
+    dx_dy2 = interval_mul_nonneg(dx, dy2, op_counter=op_counter)
+    mu12 = interval_add(
+        interval_sub(
+            interval_sub(
+                sm12,
+                interval_scale(2.0, dy_sm11, op_counter=op_counter),
+                op_counter=op_counter,
+            ),
+            dx_sm02,
+            op_counter=op_counter,
+        ),
+        interval_scale(
+            2.0,
+            interval_mul_nonneg(dx_dy2, m00, op_counter=op_counter),
+            op_counter=op_counter,
+        ),
+        op_counter=op_counter,
+    )
+
+    _record_ops(op_counter, memory_reads=18, memory_writes=14)
+    return {
+        (2, 0): mu20,
+        (0, 2): mu02,
+        (1, 1): mu11,
+        (3, 0): mu30,
+        (0, 3): mu03,
+        (2, 1): mu21,
+        (1, 2): mu12,
+    }
+
+
+def _pixel_central_moments_numpy(
+    lo_arr: Any,
+    hi_arr: Any,
+    x_bar: Interval,
+    y_bar: Interval,
+) -> dict[tuple[int, int], Interval]:
+    assert np is not None
+    height, width = int(lo_arr.shape[0]), int(lo_arr.shape[1])
+
+    xs = np.arange(width, dtype=np.float64)
+    ys = np.arange(height, dtype=np.float64)
+    dx_lo = xs - x_bar.hi
+    dx_hi = xs - x_bar.lo
+    dy_lo = ys - y_bar.hi
+    dy_hi = ys - y_bar.lo
+
+    dx2_lo = np.where(dx_lo >= 0.0, dx_lo * dx_lo, np.where(dx_hi <= 0.0, dx_hi * dx_hi, 0.0))
+    dx2_hi = np.maximum(dx_lo * dx_lo, dx_hi * dx_hi)
+    dy2_lo = np.where(dy_lo >= 0.0, dy_lo * dy_lo, np.where(dy_hi <= 0.0, dy_hi * dy_hi, 0.0))
+    dy2_hi = np.maximum(dy_lo * dy_lo, dy_hi * dy_hi)
+
+    dx3_lo = (dx_lo * dx_lo) * dx_lo
+    dx3_hi = (dx_hi * dx_hi) * dx_hi
+    dy3_lo = (dy_lo * dy_lo) * dy_lo
+    dy3_hi = (dy_hi * dy_hi) * dy_hi
+
+    c_lo = lo_arr.sum(axis=0)
+    c_hi = hi_arr.sum(axis=0)
+    r_lo = lo_arr.sum(axis=1)
+    r_hi = hi_arr.sum(axis=1)
+
+    mu20_lo = float(dx2_lo @ c_lo)
+    mu20_hi = float(dx2_hi @ c_hi)
+    mu02_lo = float(dy2_lo @ r_lo)
+    mu02_hi = float(dy2_hi @ r_hi)
+
+    mu30_lo = float(np.sum(np.where(dx3_lo >= 0.0, dx3_lo * c_lo, dx3_lo * c_hi)))
+    mu30_hi = float(np.sum(np.where(dx3_hi >= 0.0, dx3_hi * c_hi, dx3_hi * c_lo)))
+    mu03_lo = float(np.sum(np.where(dy3_lo >= 0.0, dy3_lo * r_lo, dy3_lo * r_hi)))
+    mu03_hi = float(np.sum(np.where(dy3_hi >= 0.0, dy3_hi * r_hi, dy3_hi * r_lo)))
+
+    # K_21 = Delta_y *+ Delta_x^(2), then *+ [B^-, B^+]
+    q_lo_min = lo_arr @ dx2_lo
+    q_hi_max = hi_arr @ dx2_hi
+    mu21_lo = float(np.sum(np.where(dy_lo >= 0.0, dy_lo * q_lo_min, dy_lo * q_hi_max)))
+    mu21_hi = float(np.sum(np.where(dy_hi >= 0.0, dy_hi * q_hi_max, dy_hi * q_lo_min)))
+
+    # K_12 = Delta_x *+ Delta_y^(2), then *+ [B^-, B^+]
+    dx_lo_pos = np.where(dx_lo >= 0.0, dx_lo, 0.0)
+    dx_lo_neg = np.where(dx_lo < 0.0, dx_lo, 0.0)
+    dx_hi_pos = np.where(dx_hi >= 0.0, dx_hi, 0.0)
+    dx_hi_neg = np.where(dx_hi < 0.0, dx_hi, 0.0)
+    sx_lo_pos = lo_arr @ dx_lo_pos
+    sx_lo_neg = hi_arr @ dx_lo_neg
+    sx_hi_pos = hi_arr @ dx_hi_pos
+    sx_hi_neg = lo_arr @ dx_hi_neg
+    mu12_lo = float((dy2_lo @ sx_lo_pos) + (dy2_hi @ sx_lo_neg))
+    mu12_hi = float((dy2_hi @ sx_hi_pos) + (dy2_lo @ sx_hi_neg))
+
+    # K_11 = Delta_x * Delta_y, then *+ [B^-, B^+]
+    p00 = dy_lo[:, None] * dx_lo[None, :]
+    p01 = dy_lo[:, None] * dx_hi[None, :]
+    p10 = dy_hi[:, None] * dx_lo[None, :]
+    p11 = dy_hi[:, None] * dx_hi[None, :]
+    k11_lo = np.minimum(np.minimum(p00, p01), np.minimum(p10, p11))
+    k11_hi = np.maximum(np.maximum(p00, p01), np.maximum(p10, p11))
+    mu11_lo = float(np.sum(np.where(k11_lo >= 0.0, k11_lo * lo_arr, k11_lo * hi_arr)))
+    mu11_hi = float(np.sum(np.where(k11_hi >= 0.0, k11_hi * hi_arr, k11_hi * lo_arr)))
+
+    mu20 = clamp_nonneg(Interval(mu20_lo, max(mu20_lo, mu20_hi)))
+    mu02 = clamp_nonneg(Interval(mu02_lo, max(mu02_lo, mu02_hi)))
+    return {
+        (2, 0): mu20,
+        (0, 2): mu02,
+        (1, 1): Interval(mu11_lo, max(mu11_lo, mu11_hi)),
+        (3, 0): Interval(mu30_lo, max(mu30_lo, mu30_hi)),
+        (0, 3): Interval(mu03_lo, max(mu03_lo, mu03_hi)),
+        (2, 1): Interval(mu21_lo, max(mu21_lo, mu21_hi)),
+        (1, 2): Interval(mu12_lo, max(mu12_lo, mu12_hi)),
+    }
+
+
+def _pixel_central_moments_stdlib(
+    lo_buf: array.array,
+    hi_buf: array.array,
+    height: int,
+    width: int,
+    x_bar: Interval,
+    y_bar: Interval,
+) -> dict[tuple[int, int], Interval]:
+    dx_lo = [float(x) - x_bar.hi for x in range(width)]
+    dx_hi = [float(x) - x_bar.lo for x in range(width)]
+    dx2_lo = [0.0] * width
+    dx2_hi = [0.0] * width
+    dx3_lo = [0.0] * width
+    dx3_hi = [0.0] * width
+    for x in range(width):
+        a = dx_lo[x]
+        b = dx_hi[x]
+        a2 = a * a
+        b2 = b * b
+        if a >= 0.0:
+            dx2_lo[x], dx2_hi[x] = a2, b2
+        elif b <= 0.0:
+            dx2_lo[x], dx2_hi[x] = b2, a2
+        else:
+            dx2_lo[x], dx2_hi[x] = 0.0, (a2 if a2 >= b2 else b2)
+        dx3_lo[x] = a2 * a
+        dx3_hi[x] = b2 * b
+
+    c_lo = [0.0] * width
+    c_hi = [0.0] * width
+
+    mu02_lo = 0.0
+    mu02_hi = 0.0
+    mu11_lo = 0.0
+    mu11_hi = 0.0
+    mu03_lo = 0.0
+    mu03_hi = 0.0
+    mu21_lo = 0.0
+    mu21_hi = 0.0
+    mu12_lo = 0.0
+    mu12_hi = 0.0
+
+    for y in range(height):
+        dyl = float(y) - y_bar.hi
+        dyh = float(y) - y_bar.lo
+        dyl2 = dyl * dyl
+        dyh2 = dyh * dyh
+        if dyl >= 0.0:
+            dy2l, dy2h = dyl2, dyh2
+        elif dyh <= 0.0:
+            dy2l, dy2h = dyh2, dyl2
+        else:
+            dy2l, dy2h = 0.0, (dyl2 if dyl2 >= dyh2 else dyh2)
+        dy3l = dyl2 * dyl
+        dy3h = dyh2 * dyh
+
+        row_base = y * width
+        r_lo = 0.0
+        r_hi = 0.0
+        q_lo_min = 0.0
+        q_hi_max = 0.0
+        sx_lo_pos = 0.0
+        sx_lo_neg = 0.0
+        sx_hi_pos = 0.0
+        sx_hi_neg = 0.0
+
+        for x in range(width):
+            bl = lo_buf[row_base + x]
+            bh = hi_buf[row_base + x]
+            r_lo += bl
+            r_hi += bh
+            c_lo[x] += bl
+            c_hi[x] += bh
+
+            q_lo_min += dx2_lo[x] * bl
+            q_hi_max += dx2_hi[x] * bh
+
+            dxl = dx_lo[x]
+            dxh = dx_hi[x]
+            if dxl >= 0.0:
+                sx_lo_pos += dxl * bl
+            else:
+                sx_lo_neg += dxl * bh
+            if dxh >= 0.0:
+                sx_hi_pos += dxh * bh
+            else:
+                sx_hi_neg += dxh * bl
+
+            p00 = dyl * dxl
+            p01 = dyl * dxh
+            p10 = dyh * dxl
+            p11 = dyh * dxh
+            k_lo = min(p00, p01, p10, p11)
+            k_hi = max(p00, p01, p10, p11)
+            mu11_lo += k_lo * bl if k_lo >= 0.0 else k_lo * bh
+            mu11_hi += k_hi * bh if k_hi >= 0.0 else k_hi * bl
+
+        mu02_lo += dy2l * r_lo
+        mu02_hi += dy2h * r_hi
+        mu03_lo += dy3l * r_lo if dy3l >= 0.0 else dy3l * r_hi
+        mu03_hi += dy3h * r_hi if dy3h >= 0.0 else dy3h * r_lo
+        mu21_lo += dyl * q_lo_min if dyl >= 0.0 else dyl * q_hi_max
+        mu21_hi += dyh * q_hi_max if dyh >= 0.0 else dyh * q_lo_min
+        mu12_lo += dy2l * sx_lo_pos + dy2h * sx_lo_neg
+        mu12_hi += dy2h * sx_hi_pos + dy2l * sx_hi_neg
+
+    mu20_lo = 0.0
+    mu20_hi = 0.0
+    mu30_lo = 0.0
+    mu30_hi = 0.0
+    for x in range(width):
+        mu20_lo += dx2_lo[x] * c_lo[x]
+        mu20_hi += dx2_hi[x] * c_hi[x]
+        d3l = dx3_lo[x]
+        d3h = dx3_hi[x]
+        mu30_lo += d3l * c_lo[x] if d3l >= 0.0 else d3l * c_hi[x]
+        mu30_hi += d3h * c_hi[x] if d3h >= 0.0 else d3h * c_lo[x]
+
+    mu20 = clamp_nonneg(Interval(mu20_lo, max(mu20_lo, mu20_hi)))
+    mu02 = clamp_nonneg(Interval(mu02_lo, max(mu02_lo, mu02_hi)))
+    return {
+        (2, 0): mu20,
+        (0, 2): mu02,
+        (1, 1): Interval(mu11_lo, max(mu11_lo, mu11_hi)),
+        (3, 0): Interval(mu30_lo, max(mu30_lo, mu30_hi)),
+        (0, 3): Interval(mu03_lo, max(mu03_lo, mu03_hi)),
+        (2, 1): Interval(mu21_lo, max(mu21_lo, mu21_hi)),
+        (1, 2): Interval(mu12_lo, max(mu12_lo, mu12_hi)),
+    }
+
+
+def compute_pixel_central_moments(
+    mask_or_b_minus: Any,
+    b_plus: Any | None = None,
+    *,
+    centroid: tuple[Interval, Interval],
+    op_counter: OpCounterLike | None = None,
+) -> dict[tuple[int, int], Interval]:
+    """Compute direct pixel-level central-moment enclosure ``I_pix(mu_pq)`` (Section 2.4).
+
+    Optional standalone comparison/verification helper implementing Enclosure A.
+    """
+    lo_data, hi_data, height, width, _ = _extract_bounds_pair(
+        mask_or_b_minus, b_plus, op_counter=op_counter
+    )
+    x_bar, y_bar = centroid
+    if np is not None:
+        out = _pixel_central_moments_numpy(lo_data, hi_data, x_bar, y_bar)
+    else:
+        out = _pixel_central_moments_stdlib(lo_data, hi_data, height, width, x_bar, y_bar)
+
+    n_px = height * width
+    _record_ops(
+        op_counter,
+        flops=20 * n_px + 20 * height + 16 * width,
+        int_ops=n_px + height + width,
+        comparisons=10 * n_px + 7 * height + 5 * width + 11,
+        memory_reads=2 * n_px,
+        memory_writes=2 * len(CENTRAL_MOMENT_ORDERS),
+    )
+    return out
+
+
+def intersect_central_moments(
+    enclosure_a: Mapping[tuple[int, int], Interval],
+    enclosure_b: Mapping[tuple[int, int], Interval],
+    *,
+    op_counter: OpCounterLike | None = None,
+) -> dict[tuple[int, int], Interval]:
+    """Intersect two sound central-moment enclosures (e.g., ``I_ref & I_pix``)."""
+    return {
+        key: intersect_clamp(enclosure_a[key], enclosure_b[key], op_counter=op_counter)
+        for key in CENTRAL_MOMENT_ORDERS
+    }
+
+
+# ---------------------------------------------------------------------------
+# Stage 5: Stateful O(1) Incremental Moment Engine (Section 2.5 & 4.1)
+# ---------------------------------------------------------------------------
+
+
+PixelUpdate = tuple[int, int, float, float, float, float]
+
+
+def diff_mask_pixels(
+    old_mask: BoundedMaskLike,
+    new_mask: BoundedMaskLike,
+    coords: Iterable[tuple[int, int]],
+) -> list[PixelUpdate]:
+    """Extract ``(x, y, old_lo, old_hi, new_lo, new_hi)`` updates for ``coords``."""
+    height, width = int(old_mask.height), int(old_mask.width)
+    if (int(new_mask.height), int(new_mask.width)) != (height, width):
+        raise ValueError(
+            f"Mask shape mismatch: {(height, width)} vs {(new_mask.height, new_mask.width)}."
+        )
+    updates: list[PixelUpdate] = []
+    for x_raw, y_raw in coords:
+        x = _validate_int_coord(x_raw, width, "x")
+        y = _validate_int_coord(y_raw, height, "y")
+        old_lo = float(old_mask.b_minus[y, x])
+        old_hi = float(old_mask.b_plus[y, x])
+        new_lo = float(new_mask.b_minus[y, x])
+        new_hi = float(new_mask.b_plus[y, x])
+        if new_lo != old_lo or new_hi != old_hi:
+            updates.append((x, y, old_lo, old_hi, new_lo, new_hi))
+    return updates
+
+
+class BoundedMomentState:
+    """Stateful UBAMA bounded-moment tracker with ``O(1)`` per-pixel updates.
+
+    Maintains raw moments ``M_pq`` (all 10 orders ``p + q <= 3``), 1D uncertainty
+    marginals ``W_x, H_y``, fixed reference anchor ``(x_ref, y_ref)`` and area
+    ``a_ref``, reference-shifted moments ``M_tilde_pq`` (7 orders ``p + q in {2, 3}``),
+    coupled centroid bounds (Theorem 2.2), ``I_ref`` central-moment enclosures,
+    degeneracy state (``M_00^- <= epsilon_m00``), and refinement ``step`` counter.
+
+    Supports automatic degenerate mass recovery: if initialized on a degenerate
+    mask (``M_00^- <= epsilon_m00``), ``update_pixel`` / ``update_pixels`` keeps
+    raw moments and marginals updated and automatically anchors ``(x_ref, y_ref)``,
+    ``shifted_moments``, ``centroid``, and ``central_moments`` on the first step
+    where ``M_00^- > epsilon_m00``.
+    """
+
+    def __init__(
+        self,
+        *,
+        height: int,
+        width: int,
+        raw_moments: dict[tuple[int, int], Interval],
+        W_x: list[float],
+        H_y: list[float],
+        x_ref: float | None,
+        y_ref: float | None,
+        a_ref: float | None,
+        shifted_moments: dict[tuple[int, int], Interval] | None,
+        centroid: tuple[Interval, Interval] | None,
+        central_moments: dict[tuple[int, int], Interval] | None,
+        is_degenerate: bool,
+        step: int = 0,
+        epsilon_m00: float = EPSILON_M00,
+        _pending_b_minus: array.array | None = None,
+        _pending_b_plus: array.array | None = None,
+    ) -> None:
+        self.height: int = height
+        self.width: int = width
+        self.epsilon_m00: float = epsilon_m00
+        self.raw_moments: dict[tuple[int, int], Interval] = dict(raw_moments)
+        self.W_x: list[float] = list(W_x)
+        self.H_y: list[float] = list(H_y)
+        self.x_ref: float | None = x_ref
+        self.y_ref: float | None = y_ref
+        self.a_ref: float | None = a_ref
+        self.shifted_moments: dict[tuple[int, int], Interval] | None = (
+            dict(shifted_moments) if shifted_moments is not None else None
+        )
+        self.centroid: tuple[Interval, Interval] | None = centroid
+        self.central_moments: dict[tuple[int, int], Interval] | None = (
+            dict(central_moments) if central_moments is not None else None
+        )
+        self.is_degenerate: bool = is_degenerate
+        self.step: int = step
+        self._pending_b_minus: array.array | None = _pending_b_minus
+        self._pending_b_plus: array.array | None = _pending_b_plus
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        """Return ``(height, width)``."""
+        return (self.height, self.width)
+
+    @property
+    def m00(self) -> Interval:
+        """Return zeroth raw moment interval ``[M_00^-, M_00^+]``."""
+        return self.raw_moments[(0, 0)]
+
+    @property
+    def x_bar(self) -> Interval | None:
+        """Return bounded x-centroid interval, or ``None`` when degenerate."""
+        return None if self.centroid is None else self.centroid[0]
+
+    @property
+    def y_bar(self) -> Interval | None:
+        """Return bounded y-centroid interval, or ``None`` when degenerate."""
+        return None if self.centroid is None else self.centroid[1]
+
+    @classmethod
+    def from_mask(
+        cls,
+        mask: BoundedMaskLike,
+        *,
+        epsilon_m00: float | None = None,
+        op_counter: OpCounterLike | None = None,
+    ) -> BoundedMomentState:
+        """Initialize ``BoundedMomentState`` from a ``BoundedMask``."""
+        return cls._from_extracted_input(mask, None, epsilon_m00=epsilon_m00, op_counter=op_counter)
+
+    @classmethod
+    def from_bounds(
+        cls,
+        b_minus: Any,
+        b_plus: Any,
+        *,
+        epsilon_m00: float = EPSILON_M00,
+        op_counter: OpCounterLike | None = None,
+    ) -> BoundedMomentState:
+        """Initialize ``BoundedMomentState`` from explicit ``(b_minus, b_plus)`` 2D grids."""
+        return cls._from_extracted_input(
+            b_minus, b_plus, epsilon_m00=epsilon_m00, op_counter=op_counter
+        )
+
+    @classmethod
+    def _from_extracted_input(
+        cls,
+        mask_or_b_minus: Any,
+        b_plus: Any | None,
+        *,
+        epsilon_m00: float | None,
+        op_counter: OpCounterLike | None,
+    ) -> BoundedMomentState:
+        lo_data, hi_data, height, width, mask_eps = _extract_bounds_pair(
+            mask_or_b_minus, b_plus, op_counter=op_counter
+        )
+        eff_eps = _validate_non_negative_float(
+            epsilon_m00
+            if epsilon_m00 is not None
+            else (mask_eps if mask_eps is not None else EPSILON_M00),
+            "epsilon_m00",
+        )
+
+        raw_moments = _compute_raw_moments_from_extracted(
+            lo_data, hi_data, height, width, op_counter
+        )
+        w_x, h_y = _compute_marginals_from_extracted(lo_data, hi_data, height, width, op_counter)
+
+        m00 = raw_moments[(0, 0)]
+        _record_ops(op_counter, comparisons=1)
+        if m00.lo <= eff_eps:
+            # Retain compact flat buffers ONLY while degenerate so mass recovery can
+            # anchor (x_ref, y_ref) and initialize shifted_moments automatically.
+            if np is not None:
+                pend_lo = array.array("d")
+                pend_lo.frombytes(lo_data.tobytes())
+                pend_hi = array.array("d")
+                pend_hi.frombytes(hi_data.tobytes())
+            else:
+                pend_lo = array.array("d", lo_data)
+                pend_hi = array.array("d", hi_data)
+            return cls(
+                height=height,
+                width=width,
+                raw_moments=raw_moments,
+                W_x=w_x,
+                H_y=h_y,
+                x_ref=None,
+                y_ref=None,
+                a_ref=None,
+                shifted_moments=None,
+                centroid=None,
+                central_moments=None,
+                is_degenerate=True,
+                step=0,
+                epsilon_m00=eff_eps,
+                _pending_b_minus=pend_lo,
+                _pending_b_plus=pend_hi,
+            )
+
+        centroid = _compute_coupled_centroid_unchecked(
+            m00.lo,
+            raw_moments[(1, 0)].lo,
+            raw_moments[(0, 1)].lo,
+            w_x,
+            h_y,
+            op_counter,
+        )
+        x_ref = centroid[0].midpoint
+        y_ref = centroid[1].midpoint
+        a_ref = max(1.0, m00.midpoint)
+        _record_ops(op_counter, flops=6, comparisons=1)
+
+        shifted_moments = _compute_shifted_moments_from_extracted(
+            lo_data, hi_data, height, width, x_ref, y_ref, op_counter
+        )
+        central_moments = compute_reference_central_moments(
+            m00,
+            shifted_moments,
+            centroid,
+            x_ref,
+            y_ref,
+            op_counter=op_counter,
+        )
+        return cls(
+            height=height,
+            width=width,
+            raw_moments=raw_moments,
+            W_x=w_x,
+            H_y=h_y,
+            x_ref=x_ref,
+            y_ref=y_ref,
+            a_ref=a_ref,
+            shifted_moments=shifted_moments,
+            centroid=centroid,
+            central_moments=central_moments,
+            is_degenerate=False,
+            step=0,
+            epsilon_m00=eff_eps,
+        )
+
+    def copy(self) -> BoundedMomentState:
+        """Return an independent deep copy of this state."""
+        return BoundedMomentState(
+            height=self.height,
+            width=self.width,
+            raw_moments=self.raw_moments,
+            W_x=self.W_x,
+            H_y=self.H_y,
+            x_ref=self.x_ref,
+            y_ref=self.y_ref,
+            a_ref=self.a_ref,
+            shifted_moments=self.shifted_moments,
+            centroid=self.centroid,
+            central_moments=self.central_moments,
+            is_degenerate=self.is_degenerate,
+            step=self.step,
+            epsilon_m00=self.epsilon_m00,
+            _pending_b_minus=(
+                array.array("d", self._pending_b_minus)
+                if self._pending_b_minus is not None
+                else None
+            ),
+            _pending_b_plus=(
+                array.array("d", self._pending_b_plus)
+                if self._pending_b_plus is not None
+                else None
+            ),
+        )
+
+    def _validate_pixel_update(
+        self,
+        x: Any,
+        y: Any,
+        old_lo: Any,
+        old_hi: Any,
+        new_lo: Any,
+        new_hi: Any,
+    ) -> PixelUpdate:
+        xi = _validate_int_coord(x, self.width, "x")
+        yi = _validate_int_coord(y, self.height, "y")
+        olo = _validate_finite_float(old_lo, "old_lo")
+        ohi = _validate_finite_float(old_hi, "old_hi")
+        nlo = _validate_finite_float(new_lo, "new_lo")
+        nhi = _validate_finite_float(new_hi, "new_hi")
+        if not (0.0 <= olo <= ohi <= 1.0):
+            raise ValueError(
+                f"Invalid prior pixel bounds [{olo}, {ohi}] at {(xi, yi)}; must lie in [0, 1]."
+            )
+        if not (0.0 <= nlo <= nhi <= 1.0):
+            raise ValueError(
+                f"Invalid new pixel bounds [{nlo}, {nhi}] at {(xi, yi)}; must lie in [0, 1]."
+            )
+        if nlo < olo or nhi > ohi:
+            raise ValueError(
+                f"Pixel update [{nlo}, {nhi}] at {(xi, yi)} violates refinement partial order "
+                f"<= prior [{olo}, {ohi}]."
+            )
+        return (xi, yi, olo, ohi, nlo, nhi)
+
+    def _accumulate_validated_updates(
+        self,
+        validated: Sequence[PixelUpdate],
+        op_counter: OpCounterLike | None,
+    ) -> None:
+        """Apply ``O(1)``-per-pixel Section 2.5 raw, marginal, and shifted updates."""
+        rm = self.raw_moments
+        m00_lo, m00_hi = rm[(0, 0)].lo, rm[(0, 0)].hi
+        m10_lo, m10_hi = rm[(1, 0)].lo, rm[(1, 0)].hi
+        m01_lo, m01_hi = rm[(0, 1)].lo, rm[(0, 1)].hi
+        m20_lo, m20_hi = rm[(2, 0)].lo, rm[(2, 0)].hi
+        m11_lo, m11_hi = rm[(1, 1)].lo, rm[(1, 1)].hi
+        m02_lo, m02_hi = rm[(0, 2)].lo, rm[(0, 2)].hi
+        m30_lo, m30_hi = rm[(3, 0)].lo, rm[(3, 0)].hi
+        m21_lo, m21_hi = rm[(2, 1)].lo, rm[(2, 1)].hi
+        m12_lo, m12_hi = rm[(1, 2)].lo, rm[(1, 2)].hi
+        m03_lo, m03_hi = rm[(0, 3)].lo, rm[(0, 3)].hi
+
+        has_shifted = self.shifted_moments is not None
+        if has_shifted:
+            assert self.shifted_moments is not None
+            assert self.x_ref is not None and self.y_ref is not None
+            sm = self.shifted_moments
+            sm20_lo, sm20_hi = sm[(2, 0)].lo, sm[(2, 0)].hi
+            sm02_lo, sm02_hi = sm[(0, 2)].lo, sm[(0, 2)].hi
+            sm11_lo, sm11_hi = sm[(1, 1)].lo, sm[(1, 1)].hi
+            sm30_lo, sm30_hi = sm[(3, 0)].lo, sm[(3, 0)].hi
+            sm03_lo, sm03_hi = sm[(0, 3)].lo, sm[(0, 3)].hi
+            sm21_lo, sm21_hi = sm[(2, 1)].lo, sm[(2, 1)].hi
+            sm12_lo, sm12_hi = sm[(1, 2)].lo, sm[(1, 2)].hi
+            x_ref = self.x_ref
+            y_ref = self.y_ref
+        else:
+            sm20_lo = sm20_hi = sm02_lo = sm02_hi = 0.0
+            sm11_lo = sm11_hi = sm30_lo = sm30_hi = 0.0
+            sm03_lo = sm03_hi = sm21_lo = sm21_hi = 0.0
+            sm12_lo = sm12_hi = 0.0
+            x_ref = 0.0
+            y_ref = 0.0
+
+        w_x = self.W_x
+        h_y = self.H_y
+        pend_lo = self._pending_b_minus
+        pend_hi = self._pending_b_plus
+        width = self.width
+        touched_x: list[int] = []
+        touched_y: list[int] = []
+
+        for x, y, old_lo, old_hi, new_lo, new_hi in validated:
+            d_lo = new_lo - old_lo  # >= 0
+            d_hi = new_hi - old_hi  # <= 0
+
+            # Raw monomials (7 multiplies)
+            xf = float(x)
+            yf = float(y)
+            x2 = xf * xf
+            y2 = yf * yf
+            xy = xf * yf
+            x3 = x2 * xf
+            y3 = y2 * yf
+            x2y = x2 * yf
+            xy2 = xf * y2
+
+            # All 10 raw moment intervals (18 multiplies + 20 adds = 38 flops)
+            m00_lo += d_lo
+            m00_hi += d_hi
+            m10_lo += xf * d_lo
+            m10_hi += xf * d_hi
+            m01_lo += yf * d_lo
+            m01_hi += yf * d_hi
+            m20_lo += x2 * d_lo
+            m20_hi += x2 * d_hi
+            m11_lo += xy * d_lo
+            m11_hi += xy * d_hi
+            m02_lo += y2 * d_lo
+            m02_hi += y2 * d_hi
+            m30_lo += x3 * d_lo
+            m30_hi += x3 * d_hi
+            m21_lo += x2y * d_lo
+            m21_hi += x2y * d_hi
+            m12_lo += xy2 * d_lo
+            m12_hi += xy2 * d_hi
+            m03_lo += y3 * d_lo
+            m03_hi += y3 * d_hi
+
+            # Marginal slack updates (3 flops)
+            dw = d_hi - d_lo
+            w_x[x] += dw
+            h_y[y] += dw
+            touched_x.append(x)
+            touched_y.append(y)
+
+            if pend_lo is not None and pend_hi is not None:
+                lin = y * width + x
+                pend_lo[lin] = new_lo
+                pend_hi[lin] = new_hi
+
+            if has_shifted:
+                # Shifted coordinates and 7 monomials (2 subs + 7 muls = 9 flops)
+                tx = xf - x_ref
+                ty = yf - y_ref
+                tx2 = tx * tx
+                ty2 = ty * ty
+                txy = tx * ty
+                tx3 = tx2 * tx
+                ty3 = ty2 * ty
+                tx2y = tx2 * ty
+                txy2 = tx * ty2
+
+                # Non-negative shifted monomials (0 comparisons, 8 flops)
+                sm20_lo += tx2 * d_lo
+                sm20_hi += tx2 * d_hi
+                sm02_lo += ty2 * d_lo
+                sm02_hi += ty2 * d_hi
+
+                # 5 signed shifted monomials (5 comparisons, 20 flops)
+                if txy >= 0.0:
+                    sm11_lo += txy * d_lo
+                    sm11_hi += txy * d_hi
+                else:
+                    sm11_lo += txy * d_hi
+                    sm11_hi += txy * d_lo
+
+                if tx3 >= 0.0:
+                    sm30_lo += tx3 * d_lo
+                    sm30_hi += tx3 * d_hi
+                else:
+                    sm30_lo += tx3 * d_hi
+                    sm30_hi += tx3 * d_lo
+
+                if ty3 >= 0.0:
+                    sm03_lo += ty3 * d_lo
+                    sm03_hi += ty3 * d_hi
+                else:
+                    sm03_lo += ty3 * d_hi
+                    sm03_hi += ty3 * d_lo
+
+                if tx2y >= 0.0:
+                    sm21_lo += tx2y * d_lo
+                    sm21_hi += tx2y * d_hi
+                else:
+                    sm21_lo += tx2y * d_hi
+                    sm21_hi += tx2y * d_lo
+
+                if txy2 >= 0.0:
+                    sm12_lo += txy2 * d_lo
+                    sm12_hi += txy2 * d_hi
+                else:
+                    sm12_lo += txy2 * d_hi
+                    sm12_hi += txy2 * d_lo
+
+        # Finite-precision crossover clamping on touched marginals (Section 2.5)
+        for x in touched_x:
+            if w_x[x] < 0.0:
+                w_x[x] = 0.0
+        for y in touched_y:
+            if h_y[y] < 0.0:
+                h_y[y] = 0.0
+
+        # Clamp crossover and apply running monotonic clamp on all 10 raw moments
+        raw_updates = (
+            ((0, 0), m00_lo, m00_hi),
+            ((1, 0), m10_lo, m10_hi),
+            ((0, 1), m01_lo, m01_hi),
+            ((2, 0), m20_lo, m20_hi),
+            ((1, 1), m11_lo, m11_hi),
+            ((0, 2), m02_lo, m02_hi),
+            ((3, 0), m30_lo, m30_hi),
+            ((2, 1), m21_lo, m21_hi),
+            ((1, 2), m12_lo, m12_hi),
+            ((0, 3), m03_lo, m03_hi),
+        )
+        for key, lv, hv in raw_updates:
+            cand = Interval(lv, lv if hv < lv else hv)
+            rm[key] = intersect_clamp(rm[key], cand)
+
+        if has_shifted:
+            assert self.shifted_moments is not None
+            sm = self.shifted_moments
+            shifted_updates = (
+                ((2, 0), sm20_lo, sm20_hi),
+                ((0, 2), sm02_lo, sm02_hi),
+                ((1, 1), sm11_lo, sm11_hi),
+                ((3, 0), sm30_lo, sm30_hi),
+                ((0, 3), sm03_lo, sm03_hi),
+                ((2, 1), sm21_lo, sm21_hi),
+                ((1, 2), sm12_lo, sm12_hi),
+            )
+            for key, lv, hv in shifted_updates:
+                cand = Interval(lv, lv if hv < lv else hv)
+                sm[key] = intersect_clamp(sm[key], cand)
+
+        # Record exact Section 2.5 Table per-pixel ops (87 FLOPs + 5 comps when non-degenerate)
+        n_upd = len(validated)
+        if has_shifted:
+            _record_ops(
+                op_counter,
+                flops=87 * n_upd,
+                int_ops=2 * n_upd,
+                comparisons=(
+                    5 * n_upd
+                    + 2 * n_upd
+                    + 5 * len(RAW_MOMENT_ORDERS)
+                    + 5 * len(CENTRAL_MOMENT_ORDERS)
+                ),
+                memory_reads=36 * n_upd,
+                memory_writes=36 * n_upd,
+            )
+        else:
+            _record_ops(
+                op_counter,
+                flops=50 * n_upd,
+                int_ops=4 * n_upd,
+                comparisons=2 * n_upd + 5 * len(RAW_MOMENT_ORDERS),
+                memory_reads=22 * n_upd,
+                memory_writes=24 * n_upd,
+            )
+
+    def recompute_derived(
+        self,
+        op_counter: OpCounterLike | None = None,
+    ) -> BoundedMomentState:
+        """Re-evaluate centroid and ``I_ref`` central moments from current accumulators.
+
+        Handles automatic degenerate mass recovery on the first transition where
+        ``M_00^- > epsilon_m00`` and applies ``O(1)`` running monotonic intersection
+        clamping on all subsequent steps ``t > t_0``.
+        """
+        m00 = self.raw_moments[(0, 0)]
+        _record_ops(op_counter, comparisons=1)
+        if self.is_degenerate:
+            if m00.lo <= self.epsilon_m00:
+                return self
+
+            # Degenerate mass recovery at anchor step t_0: M_00^- > epsilon_m00.
+            assert self._pending_b_minus is not None and self._pending_b_plus is not None
+            centroid = _compute_coupled_centroid_unchecked(
+                m00.lo,
+                self.raw_moments[(1, 0)].lo,
+                self.raw_moments[(0, 1)].lo,
+                self.W_x,
+                self.H_y,
+                op_counter,
+            )
+            x_ref = centroid[0].midpoint
+            y_ref = centroid[1].midpoint
+            a_ref = max(1.0, m00.midpoint)
+            _record_ops(op_counter, flops=6, comparisons=1)
+
+            if np is not None:
+                lo_view = np.frombuffer(self._pending_b_minus, dtype=np.float64).reshape(
+                    (self.height, self.width)
+                )
+                hi_view = np.frombuffer(self._pending_b_plus, dtype=np.float64).reshape(
+                    (self.height, self.width)
+                )
+                shifted = _compute_shifted_moments_from_extracted(
+                    lo_view, hi_view, self.height, self.width, x_ref, y_ref, op_counter
+                )
+            else:
+                shifted = _compute_shifted_moments_from_extracted(
+                    self._pending_b_minus,
+                    self._pending_b_plus,
+                    self.height,
+                    self.width,
+                    x_ref,
+                    y_ref,
+                    op_counter,
+                )
+
+            central = compute_reference_central_moments(
+                m00, shifted, centroid, x_ref, y_ref, op_counter=op_counter
+            )
+            self.x_ref = x_ref
+            self.y_ref = y_ref
+            self.a_ref = a_ref
+            self.shifted_moments = shifted
+            self.centroid = centroid
+            self.central_moments = central
+            self.is_degenerate = False
+            self._pending_b_minus = None
+            self._pending_b_plus = None
+            return self
+
+        # Post-initialization step (t > t_0): O(W + H) centroid + O(1) central + running clamp.
+        assert self.x_ref is not None and self.y_ref is not None
+        assert self.shifted_moments is not None
+        assert self.centroid is not None and self.central_moments is not None
+
+        raw_centroid = _compute_coupled_centroid_unchecked(
+            m00.lo,
+            self.raw_moments[(1, 0)].lo,
+            self.raw_moments[(0, 1)].lo,
+            self.W_x,
+            self.H_y,
+            op_counter,
+        )
+        clamped_centroid = (
+            intersect_clamp(self.centroid[0], raw_centroid[0], op_counter=op_counter),
+            intersect_clamp(self.centroid[1], raw_centroid[1], op_counter=op_counter),
+        )
+        raw_central = compute_reference_central_moments(
+            m00,
+            self.shifted_moments,
+            clamped_centroid,
+            self.x_ref,
+            self.y_ref,
+            op_counter=op_counter,
+        )
+        clamped_central = {
+            key: intersect_clamp(
+                self.central_moments[key], raw_central[key], op_counter=op_counter
+            )
+            for key in CENTRAL_MOMENT_ORDERS
+        }
+        self.centroid = clamped_centroid
+        self.central_moments = clamped_central
+        return self
+
+    def update_pixel(
+        self,
+        x: int,
+        y: int,
+        old_lo: float,
+        old_hi: float,
+        new_lo: float,
+        new_hi: float,
+        op_counter: OpCounterLike | None = None,
+        *,
+        recompute_derived: bool = True,
+    ) -> BoundedMomentState:
+        """Apply an ``O(1)`` incremental update for one refined pixel ``(x, y)``."""
+        validated = self._validate_pixel_update(x, y, old_lo, old_hi, new_lo, new_hi)
+        self._accumulate_validated_updates((validated,), op_counter)
+        if recompute_derived:
+            self.recompute_derived(op_counter=op_counter)
+        self.step += 1
+        return self
+
+    def update_pixels(
+        self,
+        updates: Iterable[PixelUpdate],
+        op_counter: OpCounterLike | None = None,
+        *,
+        recompute_derived: bool = True,
+    ) -> BoundedMomentState:
+        """Apply batched ``O(|updates|)`` incremental updates, recomputing derived bounds once."""
+        validated: list[PixelUpdate] = []
+        for entry in updates:
+            if not isinstance(entry, tuple) or len(entry) != 6:
+                raise ValueError(
+                    "Each update must be a 6-tuple (x, y, old_lo, old_hi, new_lo, new_hi), "
+                    f"got {entry!r}."
+                )
+            validated.append(self._validate_pixel_update(*entry))
+
+        if not validated:
+            return self
+
+        self._accumulate_validated_updates(validated, op_counter)
+        if recompute_derived:
+            self.recompute_derived(op_counter=op_counter)
+        self.step += 1
+        return self
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        """Serialize moment state to a JSON-compatible summary dictionary."""
+        return {
+            "height": self.height,
+            "width": self.width,
+            "step": self.step,
+            "is_degenerate": self.is_degenerate,
+            "epsilon_m00": self.epsilon_m00,
+            "x_ref": self.x_ref,
+            "y_ref": self.y_ref,
+            "a_ref": self.a_ref,
+            "raw_moments": {f"{p}{q}": iv.to_dict() for (p, q), iv in self.raw_moments.items()},
+            "centroid": (
+                {"x": self.centroid[0].to_dict(), "y": self.centroid[1].to_dict()}
+                if self.centroid is not None
+                else None
+            ),
+            "central_moments": (
+                {f"{p}{q}": iv.to_dict() for (p, q), iv in self.central_moments.items()}
+                if self.central_moments is not None
+                else None
+            ),
+        }
+
+
+def compute_bounded_moments(
+    mask_or_b_minus: Any,
+    b_plus: Any | None = None,
+    *,
+    epsilon_m00: float | None = None,
+    op_counter: OpCounterLike | None = None,
+) -> BoundedMomentState:
+    """Compute full UBAMA bounded moments and return an incrementally updatable state."""
+    return BoundedMomentState._from_extracted_input(
+        mask_or_b_minus,
+        b_plus,
+        epsilon_m00=epsilon_m00,
+        op_counter=op_counter,
+    )
