@@ -455,6 +455,57 @@ def test_interval_arithmetic_operators_exactness_and_sign_crossing() -> None:
     assert bm.clamp_nonneg(bm.Interval(1.0, 5.0)) == bm.Interval(1.0, 5.0)
 
 
+def test_complex_scalar_rejection_and_interval_pow_pos_overflow() -> None:
+    iv = bm.Interval(1.0, 2.0)
+
+    # Python complex scalars are rejected cleanly in construction and arithmetic.
+    with pytest.raises(ValueError, match="complex"):
+        bm.Interval(1.0 + 2.0j, 3.0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="complex"):
+        bm.Interval.point(1.0 + 0.0j)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="complex"):
+        bm.interval_scale(1.0 + 2.0j, iv)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        _ = iv + (1.0 + 2.0j)  # type: ignore[operator]
+    with pytest.raises(TypeError):
+        _ = (1.0 + 2.0j) * iv  # type: ignore[operator]
+
+    # NumPy complex scalars (including zero imaginary part) are rejected when NumPy is installed.
+    if bm.np is not None:
+        c128 = bm.np.complex128(1.5 + 2.5j)
+        c128_real = bm.np.complex128(1.5 + 0.0j)
+        c64 = bm.np.complex64(1.0 - 1.0j)
+
+        with pytest.raises(ValueError, match="complex"):
+            bm.Interval(c128, 3.0)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="complex"):
+            bm.Interval(0.0, c128_real)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="complex"):
+            bm.Interval.point(c64)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="complex"):
+            bm.interval_scale(c128, iv)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            _ = iv + c128  # type: ignore[operator]
+        with pytest.raises(TypeError):
+            _ = c128 * iv  # type: ignore[operator]
+
+        # Real NumPy integer/floating scalars continue to work seamlessly.
+        real_iv = bm.Interval(bm.np.int64(1), bm.np.float32(2.5))
+        assert real_iv == bm.Interval(1.0, 2.5)
+        assert real_iv + bm.np.float64(0.5) == bm.Interval(1.5, 3.0)
+        assert bm.np.int32(2) * real_iv == bm.Interval(2.0, 5.0)
+
+    # Overflow in interval_pow_pos raises ValueError("must be finite"), unified with add/sq.
+    with pytest.raises(ValueError, match="must be finite"):
+        bm.interval_pow_pos(bm.Interval(1.0, 1e200), 2.0)
+    with pytest.raises(ValueError, match="must be finite"):
+        bm.Interval(1e200, 1e201).pow_pos(2.5)
+    with pytest.raises(ValueError, match="must be finite"):
+        _ = bm.Interval(1e308, 1e308) + bm.Interval(1e308, 1e308)
+    with pytest.raises(ValueError, match="must be finite"):
+        _ = bm.Interval(1e200, 1e200).sq()
+
+
 def test_intersect_clamp_all_overlap_and_disjoint_cases() -> None:
     prev = bm.Interval(1.0, 5.0)
 
@@ -1024,6 +1075,198 @@ def test_update_pixel_validation_is_strict_and_atomic() -> None:
     # Empty batch is a clean no-op
     state.update_pixels([])
     assert state.step == 0
+
+
+def _assert_state_identical(actual: Any, expected: Any) -> None:
+    """Assert exact structural equality across every mutable field of BoundedMomentState."""
+    assert actual.step == expected.step
+    assert actual.is_degenerate == expected.is_degenerate
+    assert actual.raw_moments == expected.raw_moments
+    assert actual.W_x == expected.W_x
+    assert actual.H_y == expected.H_y
+    assert actual.x_ref == expected.x_ref
+    assert actual.y_ref == expected.y_ref
+    assert actual.a_ref == expected.a_ref
+    assert actual.shifted_moments == expected.shifted_moments
+    assert actual.centroid == expected.centroid
+    assert actual.central_moments == expected.central_moments
+    if expected._pending_b_minus is None:
+        assert actual._pending_b_minus is None
+    else:
+        assert actual._pending_b_minus is not None
+        assert list(actual._pending_b_minus) == list(expected._pending_b_minus)
+    if expected._pending_b_plus is None:
+        assert actual._pending_b_plus is None
+    else:
+        assert actual._pending_b_plus is not None
+        assert list(actual._pending_b_plus) == list(expected._pending_b_plus)
+
+
+def test_update_pixels_rejects_duplicate_coordinates_atomically() -> None:
+    # 1. Non-degenerate state: duplicate (x, y) rejected atomically with zero mutation.
+    lo = [
+        [1.0, 1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+    ]
+    hi = [
+        [1.0, 1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.5, 0.0],
+    ]
+    state = bm.compute_bounded_moments(lo, hi)
+    assert not state.is_degenerate
+    snap = state.copy()
+
+    counter = metrics.OpCounter()
+    with pytest.raises(ValueError, match="Duplicate"):
+        state.update_pixels(
+            [
+                (2, 0, 0.0, 1.0, 1.0, 1.0),
+                (1, 1, 0.0, 1.0, 0.0, 0.0),
+                (2, 0, 0.0, 1.0, 1.0, 1.0),
+            ],
+            op_counter=counter,
+        )
+    _assert_state_identical(state, snap)
+    assert counter.total_ops == 0
+
+    # Duplicate coordinate with chained bounds or recompute_derived=False is also rejected.
+    with pytest.raises(ValueError, match="Duplicate"):
+        state.update_pixels(
+            [
+                (1, 1, 0.0, 1.0, 0.25, 0.75),
+                (1, 1, 0.25, 0.75, 0.5, 0.5),
+            ],
+            recompute_derived=False,
+        )
+    _assert_state_identical(state, snap)
+
+    if bm.np is not None:
+        with pytest.raises(ValueError, match="Duplicate"):
+            state.update_pixels(
+                [
+                    (2, 0, 0.0, 1.0, 1.0, 1.0),
+                    (bm.np.int64(2), bm.np.int64(0), 0.0, 1.0, 1.0, 1.0),  # type: ignore[arg-type]
+                ]
+            )
+        _assert_state_identical(state, snap)
+
+    # 2. Degenerate mass-recovery state (is_degenerate=True): duplicate (x, y) leaves
+    # raw_moments, marginals, and _pending_b_minus/_pending_b_plus completely unchanged.
+    deg_lo = [[0.0] * 5 for _ in range(4)]
+    deg_hi = [[0.0] * 5 for _ in range(4)]
+    for y in range(1, 3):
+        for x in range(1, 4):
+            deg_hi[y][x] = 1.0
+    deg_state = bm.compute_bounded_moments(deg_lo, deg_hi)
+    assert deg_state.is_degenerate is True
+    deg_snap = deg_state.copy()
+
+    deg_counter = metrics.OpCounter()
+    with pytest.raises(ValueError, match="Duplicate"):
+        deg_state.update_pixels(
+            [
+                (1, 1, 0.0, 1.0, 0.0, 0.0),
+                (2, 1, 0.0, 1.0, 1.0, 1.0),
+                (2, 1, 0.0, 1.0, 1.0, 1.0),
+            ],
+            op_counter=deg_counter,
+        )
+    _assert_state_identical(deg_state, deg_snap)
+    assert deg_counter.total_ops == 0
+
+    # A subsequent valid batch on the untouched degenerate state recovers cleanly and exactly.
+    deg_lo[1][2], deg_hi[1][2] = 1.0, 1.0
+    deg_lo[1][1], deg_hi[1][1] = 0.0, 0.0
+    deg_state.update_pixels(
+        [
+            (1, 1, 0.0, 1.0, 0.0, 0.0),
+            (2, 1, 0.0, 1.0, 1.0, 1.0),
+        ]
+    )
+    assert deg_state.is_degenerate is False
+    assert deg_state.step == 1
+    _assert_state_matches_reference(deg_state, deg_lo, deg_hi)
+
+
+@pytest.mark.parametrize("seg_mode", ["binary", "continuous"])
+def test_diff_mask_pixels_deduplicates_and_matches_full_recomputation(seg_mode: str) -> None:
+    blurred = ds.apply_motion_blur(
+        ds.render_geometric_shape(
+            "star",
+            resolution=(32, 40),
+            size_ratio=0.35,
+            rotation_deg=18.0,
+            grayscale=True,
+        ),
+        kernel_size=5,
+        angle_deg=25.0,
+    )
+    cfg = seg.SegmentationConfig(
+        band_half_width=0.09,
+        mode=seg_mode,
+        gradient_weight=0.12,
+        auto_polarity=True,
+    )
+    m0 = seg.segment_bounded(blurred, cfg)
+    assert not m0.is_degenerate
+    assert m0.n_uncertain >= 8
+
+    # Build a non-sorted coordinate list with repeated uncertain and certain pixels.
+    sample = list(m0.uncertain_pixels[:8])
+    first_seen_order = [
+        sample[5],
+        sample[1],
+        sample[7],
+        sample[0],
+        (0, 0),
+        sample[3],
+        sample[2],
+    ]
+    dup_coords = [
+        first_seen_order[0],
+        first_seen_order[1],
+        first_seen_order[0],
+        first_seen_order[2],
+        first_seen_order[1],
+        first_seen_order[3],
+        first_seen_order[4],
+        first_seen_order[4],
+        first_seen_order[5],
+        first_seen_order[2],
+        first_seen_order[6],
+        first_seen_order[6],
+    ]
+
+    m1 = seg.refine_pixels(m0, dup_coords, config=cfg)
+    diffs = bm.diff_mask_pixels(m0, m1, dup_coords)
+
+    # Emitted coordinates are strictly unique and preserve first-seen deterministic order.
+    emitted_coords = [(entry[0], entry[1]) for entry in diffs]
+    assert len(emitted_coords) == len(set(emitted_coords))
+    expected_changed = [
+        (x, y)
+        for x, y in first_seen_order
+        if (
+            float(m1.b_minus[y, x]) != float(m0.b_minus[y, x])
+            or float(m1.b_plus[y, x]) != float(m0.b_plus[y, x])
+        )
+    ]
+    assert emitted_coords == expected_changed
+    assert len(diffs) > 0
+
+    # Canonical refine_pixels -> diff_mask_pixels -> update_pixels matches full recomputation.
+    state = bm.BoundedMomentState.from_mask(m0)
+    snap0 = state.copy()
+    state.update_pixels(diffs)
+    assert state.step == 1
+    _assert_monotonic_contraction(snap0, state)
+    _assert_state_matches_reference(state, m1.b_minus.tolist(), m1.b_plus.tolist())
+
+    # Out-of-bounds coordinates after duplicates are still strictly validated.
+    with pytest.raises(ValueError, match="out of bounds"):
+        bm.diff_mask_pixels(m0, m1, [first_seen_order[0], first_seen_order[0], (m0.width, 0)])
 
 
 def test_op_counter_incremental_o1_and_sublinear_vs_hw() -> None:
